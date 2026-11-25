@@ -1,5 +1,7 @@
 # Sonic and Go 1.27 Compatibility
 
+> **Historical Architecture Note (Updated November 2026)**: Sections below discussing `JIT`, `loader/funcdata_go127.go`, `moduledata`, and `GoMapIterator` linkname shims record the **historical July 2026 pre-convergence baseline**. Current Sonic has removed `JIT`, `loader`, and all `//go:linkname` private runtime dependencies (see [`README.md`](../README.md) and [`INTRODUCTION.md`](INTRODUCTION.md)). The JSON behavioral case catalog in [`compatibility/`](../compatibility/) remains active.
+
 Last updated: July 30, 2026
 Test module: [`compatibility/`](../compatibility/)
 
@@ -106,24 +108,25 @@ a promise that the final Go 1.27 implementation will keep the same behavior.
 
 | Case and test | Input or type | SonicStd | GoStd127 | LegacyStd | Compatibility impact |
 |---|---|---|---|---|---|
-| [`F32-OVF`](../compatibility/catalog_test.go#L40) | Value above float32 range | Error; destination remains `0` | Error; destination becomes `+Inf` | Error; destination remains `0` | Error-time mutation |
-| [`F64-OVF`](../compatibility/catalog_test.go#L58) | `1e1000` | Error; destination remains `0` | Error; destination becomes `+Inf` | Error; destination remains `0` | Error-time mutation |
-| [`F64-LONG-OVF`](../compatibility/catalog_test.go#L793) | 1,712-digit mantissa followed by `e-913` | No error; incorrectly returns a finite value near `5.33e-114` | Range error; element becomes `+Inf` | Range error; element remains `nil` | Historical range-detection bug exposed by Go 1.27 |
-| [`MAP-F64-ENC`](../compatibility/catalog_test.go#L80) | `map[float64]string` | Unsupported | Encodes successfully | Unsupported | Accepted type set |
-| [`MAP-PTR-ENC`](../compatibility/catalog_test.go#L98) | `map[*int]*int` | Unsupported | Encodes successfully | Unsupported | Accepted type set |
-| [`MAP-F64-DEC`](../compatibility/catalog_test.go#L118) | Float map keys | Decodes successfully | Decodes successfully | Error | Accepted type set |
-| [`STR-NULL`](../compatibility/catalog_test.go#L144) | `,string` pointer fields receive `"null"` | Nil pointers; no error | `*string` path returns a type error | Matches SonicStd | Error and pointer state |
-| [`UTF8-ENC`](../compatibility/catalog_test.go#L173) | Go string contains invalid UTF-8 | Escaped `\ufffd` | Literal U+FFFD in output | Matches SonicStd | Byte-level output |
-| [`TMPTR-UNJ`](../compatibility/catalog_test.go#L219) | Named pointer whose element implements `UnmarshalJSON` | Uses default field decoding | Calls `UnmarshalJSON` | Matches SonicStd | Method dispatch |
-| [`UNJ-PARTIAL`](../compatibility/catalog_test.go#L264) | Custom unmarshal fails before field `E` | JIT keeps `E=0`; OptDec writes `E=1` | Writes `E=1` | Keeps `E=0` | Error-time partial writes |
-| [`TM-KEY-QUOTE`](../compatibility/catalog_test.go#L303) | `MarshalText` returns quoted text | Quotes delimit the key | Quotes become key content and are re-escaped | Matches SonicStd | Encoded map-key bytes |
-| [`IFACE-SKIP-NONPTR`](../compatibility/catalog_test.go#L355) | Interface holds a non-pointer value | Error; preserves the dynamic type | Type error; interface becomes nil | Matches SonicStd | Interface state |
-| [`IFACE-SKIP-NILPTR`](../compatibility/catalog_test.go#L379) | Interface holds a typed nil | Error; preserves the typed nil | Type error; interface becomes nil | Matches SonicStd | Interface state |
-| [`SELF-REF`](../compatibility/catalog_test.go#L410) | Self-referential `interface{}` | Replaces the cycle with a map | Not called because rc2 recurses to stack overflow | Not compared | Process availability |
+| [`F32-OVF`](../compatibility/catalog_test.go#L41) | Value above float32 range | Error; destination remains `0` | Error; `+Inf` (< 1.27.3) or `0` (>= 1.27.3) | Error; destination remains `0` | Error-time mutation (fixed in Go 1.27.3) |
+| [`F64-OVF`](../compatibility/catalog_test.go#L64) | `1e1000` | Error; destination remains `0` | Error; `+Inf` (< 1.27.3) or `0` (>= 1.27.3) | Error; destination remains `0` | Error-time mutation (fixed in Go 1.27.3) |
+| [`F64-LONG-OVF`](../compatibility/catalog_test.go#L862) | 1,712-digit mantissa followed by `e-913` | Fixed: range error; element remains `nil` (historical `<= v1.15.2` returned finite `5.33e-114`) | Range error; element becomes `+Inf` (< 1.27.3) or `float64(0)` (>= 1.27.3) | Range error on Go 1.27 `nojsonv2`; Go `<= 1.26` stdlib returns finite `5.33e-114` | Resolved in native Sonic |
+| [`MAP-F64-ENC`](../compatibility/catalog_test.go#L91) | `map[float64]string` | Unsupported | Encodes successfully | Unsupported | Accepted type set |
+| [`MAP-PTR-ENC`](../compatibility/catalog_test.go#L113) | `map[*int]*int` | Unsupported | Encodes successfully | Unsupported | Accepted type set |
+| [`MAP-F64-DEC`](../compatibility/catalog_test.go#L137) | Float map keys | Decodes successfully | Decodes successfully | Error | Accepted type set |
+| [`STR-NULL`](../compatibility/catalog_test.go#L166) | `,string` pointer fields receive `"null"` | Nil pointers; no error | `*string` path returns a type error | Matches SonicStd | Error and pointer state |
+| [`UTF8-ENC`](../compatibility/catalog_test.go#L201) | Go string contains invalid UTF-8 | Escaped `\ufffd` | Literal U+FFFD in output | Matches SonicStd | Byte-level output |
+| [`TMPTR-UNJ`](../compatibility/catalog_test.go#L251) | Named pointer whose element implements `UnmarshalJSON` | Uses default field decoding | Calls `UnmarshalJSON` | Matches SonicStd | Method dispatch |
+| [`UNJ-PARTIAL`](../compatibility/catalog_test.go#L299) | Custom unmarshal fails before field `E` | Writes `E=1` (historical JIT kept `E=0`) | Writes `E=1` | Keeps `E=0` | Error-time partial writes |
+| [`TM-KEY-QUOTE`](../compatibility/catalog_test.go#L337) | `MarshalText` returns quoted text | Quotes delimit the key | Quotes become key content and are re-escaped | Matches SonicStd | Encoded map-key bytes |
+| [`IFACE-SKIP-NONPTR`](../compatibility/catalog_test.go#L392) | Interface holds a non-pointer value | Error; preserves the dynamic type | Type error; interface becomes nil | Matches SonicStd | Interface state |
+| [`IFACE-SKIP-NILPTR`](../compatibility/catalog_test.go#L416) | Interface holds a typed nil | Error; preserves the typed nil | Type error; interface becomes nil | Matches SonicStd | Interface state |
+| [`SELF-REF`](../compatibility/catalog_test.go#L447) | Self-referential `interface{}` | Replaces the cycle with a map | Not called because rc2 recurses to stack overflow | Not compared | Process availability |
 
-`UNJ-PARTIAL`, `SYN-PREMUT`, `STRING-GONUM`, `STRING-GONUM-PLUS`, and
-`BASE64-ERROR` have explicit decoder-dependent expectations. They read
-`internal/envs.UseOptDec` and pin both JIT and OptDec behavior.
+Historical v1 builds split `UNJ-PARTIAL`, `SYN-PREMUT`, `STRING-GONUM`,
+`STRING-GONUM-PLUS`, and `BASE64-ERROR` between the legacy JIT decoder and
+`OptDec`; current Sonic runs the converged `OptDec` core across all native
+architectures.
 
 The most consequential differences are error-time mutation, interface state,
 and self-reference handling. They can change application state even when both
@@ -160,11 +163,11 @@ were not represented in the original catalog:
 
 | Case and test | SonicStd | GoStd127 | LegacyStd | Classification |
 |---|---|---|---|---|
-| [`TEXT-APPEND`](../compatibility/catalog_test.go#L774) | Calls `MarshalText`, producing `"MARSHAL"` | Prefers `AppendText`, producing `"APPEND"` | Calls `MarshalText` | Go 1.27 accepted behavior change |
-| [`STRING-GONUM`](../compatibility/catalog_test.go#L578) | Independent subtests show JIT rejects `"00012"` and `"0x1_4p-2"`; OptDec decodes them as `12` and `5` | Decodes them as `12` and `5` | Same as GoStd127 | Sonic JIT v1 gap |
-| [`SYN-PREMUT`](../compatibility/catalog_test.go#L537) | JIT writes `A=1` before the later syntax error; OptDec leaves the destination unchanged | Leaves the destination unchanged | Same as GoStd127 | Sonic JIT v1 gap |
-| [`MAP-VALUE-REPLACE`](../compatibility/catalog_test.go#L561) | Merges an object into the existing map value | Replaces the map value before decoding | Same as GoStd127 | Existing SonicStd v1 gap |
-| [`MARSHAL-ERR-WRAP`](../compatibility/catalog_test.go#L621) | Returns the error from `MarshalJSON` directly | Wraps it in `*json.MarshalerError` | Wraps it in `*json.MarshalerError` | Existing SonicStd error-contract gap |
+| [`TEXT-APPEND`](../compatibility/catalog_test.go#L839) | Calls `MarshalText`, producing `"MARSHAL"` | Prefers `AppendText`, producing `"APPEND"` | Calls `MarshalText` | Go 1.27 accepted behavior change |
+| [`STRING-GONUM`](../compatibility/catalog_test.go#L620) | Decodes them as `12` and `5` (historical JIT rejected them) | Decodes them as `12` and `5` | Same as GoStd127 | Resolved in native Sonic |
+| [`SYN-PREMUT`](../compatibility/catalog_test.go#L582) | Leaves the destination unchanged (historical JIT wrote `A=1` before the later syntax error) | Leaves the destination unchanged | Same as GoStd127 | Resolved in native Sonic |
+| [`MAP-VALUE-REPLACE`](../compatibility/catalog_test.go#L603) | Replaces the map value before decoding (historical v1 merged into the existing map value) | Replaces the map value before decoding | Same as GoStd127 | Resolved in native Sonic |
+| [`MARSHAL-ERR-WRAP`](../compatibility/catalog_test.go#L658) | Returns the error from `MarshalJSON` directly | Wraps it in `*json.MarshalerError` | Wraps it in `*json.MarshalerError` | Existing SonicStd error-contract gap |
 
 `TEXT-APPEND` is the only new GoStd127-versus-LegacyStd difference in this
 group. Go [issue #79852](https://github.com/golang/go/issues/79852) considered
@@ -202,12 +205,12 @@ when only the backend is switched:
 
 | Case and test | SonicStd | GoStd127 | LegacyStd | Impact |
 |---|---|---|---|---|
-| [`STRING-GONUM-PLUS`](../compatibility/catalog_test.go#L639) | Independent subtests show JIT rejects leading `+` and `.5`; OptDec accepts them | Accepts them | Rejects them | Accepted numeric grammar |
-| [`MAP-STRING-TEXT`](../compatibility/catalog_test.go#L685) | Uses the underlying named-string key | Calls `MarshalText` | Uses the underlying key | Method dispatch and map-key bytes |
-| [`BASE64-ERROR`](../compatibility/catalog_test.go#L702) | Clears the byte slice; JIT returns `base64.CorruptInputError`, OptDec returns a mismatch error | Preserves it and wraps the cause in `*json.UnmarshalTypeError` | Preserves it and returns `base64.CorruptInputError` directly | Destination state and error type |
-| [`MARSHAL-ERR-WRAP`](../compatibility/catalog_test.go#L621) | Returns the original error | `MarshalerError.Type` is `*T` | `MarshalerError.Type` is `T` | Observable error metadata |
-| [`UNSUPPORTED-VALUE-PAYLOAD`](../compatibility/catalog_test.go#L723) | `Value` remains populated | `Value` is an invalid `reflect.Value` | `Value` contains the unsupported value | Observable error metadata |
-| [`UNMARSHAL-TYPE-ROOT`](../compatibility/catalog_test.go#L744) | Returns Sonic's own mismatch error | `Struct` names the root destination type | `Struct` names the immediate containing type | Error classification and logging |
+| [`STRING-GONUM-PLUS`](../compatibility/catalog_test.go#L681) | Accepts them (historical JIT rejected leading `+` and `.5`) | Accepts them | Rejects them | Accepted numeric grammar |
+| [`MAP-STRING-TEXT`](../compatibility/catalog_test.go#L727) | Uses the underlying named-string key | Calls `MarshalText` | Uses the underlying key | Method dispatch and map-key bytes |
+| [`BASE64-ERROR`](../compatibility/catalog_test.go#L748) | Clears the byte slice and returns `base64.CorruptInputError` | Preserves it and wraps the cause in `*json.UnmarshalTypeError` | Preserves it and returns `base64.CorruptInputError` directly | Destination state and error type |
+| [`MARSHAL-ERR-WRAP`](../compatibility/catalog_test.go#L658) | Returns the original error | `MarshalerError.Type` is `*T` | `MarshalerError.Type` is `T` | Observable error metadata |
+| [`UNSUPPORTED-VALUE-PAYLOAD`](../compatibility/catalog_test.go#L775) | `Value` remains populated | `Value` is an invalid `reflect.Value` | `Value` contains the unsupported value | Observable error metadata |
+| [`UNMARSHAL-TYPE-ROOT`](../compatibility/catalog_test.go#L800) | Returns Sonic's own mismatch error | `Struct` names the root destination type | `Struct` names the immediate containing type | Error classification and logging |
 
 The `,string` behavior follows the same `strconv` compatibility path discussed
 in [#75619](https://github.com/golang/go/issues/75619), but leading `+` and
@@ -493,37 +496,20 @@ env -u GOROOT GOTOOLCHAIN=go1.27rc2 \
   go test ./compatibility/ -count=1
 
 # Go 1.27 legacy encoding/json backend
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 GOEXPERIMENT=nojsonv2 \
-  go test ./compatibility/ -count=1
-
-# Sonic optimized paths
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 \
-  SONIC_USE_OPTDEC=1 SONIC_USE_FASTMAP=1 SONIC_ENCODER_USE_VM=1 \
-  go test ./compatibility/ -count=1
-
-# Sonic optimized paths with the legacy encoding/json backend
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 GOEXPERIMENT=nojsonv2 \
-  SONIC_USE_OPTDEC=1 SONIC_USE_FASTMAP=1 SONIC_ENCODER_USE_VM=1 \
+env -u GOROOT GOTOOLCHAIN=go1.27.0 GOEXPERIMENT=nojsonv2 \
   go test ./compatibility/ -count=1
 ```
 
 The broader Go 1.27 validation set is:
 
 ```sh
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 GOMAXPROCS=4 \
+env -u GOROOT GOTOOLCHAIN=go1.27.0 GOMAXPROCS=4 \
   go test ./... -count=1
 
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 GOMAXPROCS=4 \
-  SONIC_USE_OPTDEC=1 SONIC_USE_FASTMAP=1 SONIC_ENCODER_USE_VM=1 \
-  go test ./... -count=1
-
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 GOMAXPROCS=4 \
-  go test -race ./loader/... -count=1
-
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 GOMAXPROCS=4 \
+env -u GOROOT GOTOOLCHAIN=go1.27.0 GOMAXPROCS=4 \
   go test -race ./issue_test -count=1
 
-env -u GOROOT GOTOOLCHAIN=go1.27rc2 GOEXPERIMENT=nojsonv2 GOMAXPROCS=4 \
+env -u GOROOT GOTOOLCHAIN=go1.27.0 GOEXPERIMENT=nojsonv2 GOMAXPROCS=4 \
   go test -race ./issue_test -count=1
 ```
 
