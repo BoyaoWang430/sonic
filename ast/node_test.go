@@ -21,16 +21,72 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/bytedance/sonic/internal/native/types"
-	"github.com/bytedance/sonic/internal/rt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestNodeInt64FloatBoundaries(t *testing.T) {
+	for _, n := range []Node{
+		NewRaw("9223372036854775808"), NewString("1e20"), NewNumber("-1e20"),
+		NewAny("NaN"), NewAny(json.Number("1e20")),
+		NewAny(float32(0x1p63)), NewAny(float64(0x1p63)),
+		NewAny(math.Nextafter(-0x1p63, math.Inf(-1))),
+		NewAny(math.Inf(1)), NewAny(math.Inf(-1)), NewAny(math.NaN()),
+	} {
+		got, err := n.Int64()
+		require.NoError(t, err)
+		require.Equal(t, int64(math.MinInt64), got)
+	}
+	for _, tc := range []struct {
+		n    Node
+		want int64
+	}{
+		{NewNumber("9223372036854775807"), math.MaxInt64},
+		{NewAny(math.Nextafter(0x1p63, 0)), math.MaxInt64 - 1023},
+		{NewAny(float32(-4.75)), -4},
+	} {
+		got, err := tc.n.Int64()
+		require.NoError(t, err)
+		require.Equal(t, tc.want, got)
+	}
+}
+
+func TestNodeNumericRangeErrorValues(t *testing.T) {
+	for _, src := range []string{"9223372036854775808", "-9223372036854775809"} {
+		for _, n := range []Node{NewRaw(src), NewNumber(src), NewAny(json.Number(src))} {
+			got, err := n.StrictInt64()
+			var numErr *strconv.NumError
+			require.ErrorAs(t, err, &numErr)
+			require.ErrorIs(t, err, strconv.ErrRange)
+			require.Zero(t, got)
+		}
+	}
+	for _, src := range []string{"1e999", "-1e999"} {
+		for _, n := range []Node{NewRaw(src), NewNumber(src), NewString(src), NewAny(src), NewAny(json.Number(src))} {
+			f, err := n.Float64()
+			var numErr *strconv.NumError
+			require.ErrorAs(t, err, &numErr)
+			require.ErrorIs(t, err, strconv.ErrRange)
+			require.Zero(t, f)
+
+			f, err = n.StrictFloat64()
+			if n.Type() == V_NUMBER {
+				require.ErrorAs(t, err, &numErr)
+				require.ErrorIs(t, err, strconv.ErrRange)
+			} else {
+				require.ErrorIs(t, err, ErrUnsupportType)
+			}
+			require.Zero(t, f)
+		}
+	}
+}
 
 func TestNodeSortKeys(t *testing.T) {
 	var src = `{"b":1,"a":2,"c":3}`
@@ -132,7 +188,7 @@ func TestNodeSortKeys2(t *testing.T) {
 //go:noinline
 func stackObj() interface{} {
 	var a int = 1
-	return rt.UnpackEface(a).Pack()
+	return a
 }
 
 func TestLoadAll(t *testing.T) {
@@ -723,8 +779,7 @@ func TestCheckError_Empty(t *testing.T) {
 	n = newRawNode("[hello]", types.V_ARRAY, false)
 	n.parseRaw(true)
 	p := NewParser("[hello]")
-	p.noLazy = true
-	p.skipValue = false
+	p.mode = parseModeEager
 	_, x := p.Parse()
 	if n.Error() != newSyntaxError(p.syntaxError(x)).Error() {
 		t.Fatal(n.Check())
@@ -1963,3 +2018,56 @@ func TestNewBytesEmpty(t *testing.T) {
 	}
 }
 
+func TestGenericSkipsEmptyNodes(t *testing.T) {
+	arr := NewArray([]Node{{}, NewNumber("1"), {}, NewString("x")})
+	gotArr, err := arr.Array()
+	require.NoError(t, err)
+	require.Equal(t, []interface{}{float64(1), "x"}, gotArr)
+
+	gotArrNum, err := arr.ArrayUseNumber()
+	require.NoError(t, err)
+	require.Equal(t, []interface{}{json.Number("1"), "x"}, gotArrNum)
+
+	gotIface, err := arr.Interface()
+	require.NoError(t, err)
+	require.Equal(t, []interface{}{float64(1), "x"}, gotIface)
+
+	obj := NewObject([]Pair{
+		{Key: "empty", Value: Node{}},
+		{Key: "a", Value: NewNumber("1")},
+		{Key: "nested", Value: NewArray([]Node{{}, NewBool(true)})},
+	})
+	gotMap, err := obj.Map()
+	require.NoError(t, err)
+	require.Equal(t, map[string]interface{}{"a": float64(1), "nested": []interface{}{true}}, gotMap)
+
+	gotMapNum, err := obj.MapUseNumber()
+	require.NoError(t, err)
+	require.Equal(t, map[string]interface{}{"a": json.Number("1"), "nested": []interface{}{true}}, gotMapNum)
+}
+
+func TestConcurrentRawInterfaceAndGet(t *testing.T) {
+	for i := 0; i < 64; i++ {
+		root := NewRawConcurrentRead("{\"a\":[1,2,3],\"b\":{\"k\":\"v\"}}")
+		done := make(chan struct{}, 4)
+		go func() {
+			_, _ = root.Interface()
+			done <- struct{}{}
+		}()
+		go func() {
+			_, _ = root.InterfaceUseNumber()
+			done <- struct{}{}
+		}()
+		go func() {
+			_, _ = root.Map()
+			done <- struct{}{}
+		}()
+		go func() {
+			_ = root.Get("b").Get("k")
+			done <- struct{}{}
+		}()
+		for j := 0; j < 4; j++ {
+			<-done
+		}
+	}
+}
