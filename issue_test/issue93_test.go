@@ -17,31 +17,32 @@
 package issue_test
 
 import (
-    . `github.com/bytedance/sonic`
-    `testing`
-    `math`
-    `encoding/json`
+	"encoding/json"
+	. "github.com/bytedance/sonic"
+	"math"
+	"testing"
 
-    `github.com/bytedance/sonic/decoder`
-    `github.com/stretchr/testify/require`
+	"github.com/bytedance/sonic/decoder"
+	"github.com/stretchr/testify/require"
 )
 
-
 func TestNegZeroInIEEE754(t *testing.T) {
-    var sonicobj, stdobj float64
-    sonicerr := Unmarshal([]byte("-0.0"), &sonicobj)
-    stderr := json.Unmarshal([]byte("-0.0"), &stdobj)
-    if sonicerr != nil && stderr == nil {
-        println(sonicerr.(decoder.SyntaxError).Description())
-        require.NoError(t, sonicerr)
-    }
-    require.Equal(t, math.Float64bits(sonicobj), math.Float64bits(stdobj))
+	var sonicobj, stdobj float64
+	sonicerr := Unmarshal([]byte("-0.0"), &sonicobj)
+	stderr := json.Unmarshal([]byte("-0.0"), &stdobj)
+	if sonicerr != nil && stderr == nil {
+		println(sonicerr.(decoder.SyntaxError).Description())
+		require.NoError(t, sonicerr)
+	}
+	require.Equal(t, math.Float64bits(sonicobj), math.Float64bits(stdobj))
 
-    _, sonicerr2 := Marshal(&stdobj)
-    _, stderr2 := json.Marshal(&stdobj)
-    if sonicerr2 != nil && stderr2 == nil {
-        println(sonicerr2)
-        require.NoError(t, sonicerr2)
-    }
-    // require.Equal(t, stdout, sonicout)
+	for _, v := range []interface{}{stdobj, float32(stdobj), &stdobj, []float64{0, stdobj}, struct {
+		F float32 `json:",string"`
+	}{float32(stdobj)}} {
+		got, err := Marshal(v)
+		require.NoError(t, err)
+		want, err := json.Marshal(v)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	}
 }

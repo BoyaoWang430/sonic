@@ -20,4 +20,9 @@
 package compatibility_test
 
 // Go < 1.27 and GOEXPERIMENT=nojsonv2 use the legacy encoding/json backend.
-const stdUsesJSONV2 = false
+const (
+	stdUsesJSONV2        = false
+	stdJSONV2Pre1273     = false
+	stdJSONV2FloatOvfInf = false
+	stdJSONV2FloatOvfMax = false
+)
