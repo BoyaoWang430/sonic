@@ -1,5 +1,4 @@
-//go:build (amd64 && go1.17 && !go1.28) || (arm64 && go1.20 && !go1.28)
-// +build amd64,go1.17,!go1.28 arm64,go1.20,!go1.28
+//go:build !sonic_compat && ((amd64 && go1.20) || (arm64 && go1.20) || (riscv64 && go1.26 && riscv64.rva22u64) || (sonic_scalar && go1.20 && (amd64 || arm64 || riscv64)))
 
 /*
  * Copyright 2021 ByteDance Inc.
@@ -22,6 +21,7 @@ package decoder
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
@@ -443,6 +443,92 @@ func TestDecodeInterfaceDuplicateKeyNullOverwrite(t *testing.T) {
 		}
 		if !reflect.DeepEqual(got, ref) {
 			t.Fatalf("input %s:\n got %#v\n want %#v", in, got, ref)
+		}
+	}
+}
+
+func TestStreamRecordPosition(t *testing.T) {
+	d := NewStreamDecoder(strings.NewReader("  123 45 \"bad\""))
+	var value int
+	require.NoError(t, d.Decode(&value))
+	require.Equal(t, 3, d.Pos())
+	require.NoError(t, d.CheckTrailings())
+	d.Reset("999")
+	require.Zero(t, d.Pos())
+	require.NoError(t, d.Decoder.Decode(&value))
+	require.Equal(t, 999, value)
+	require.NoError(t, d.Decode(&value))
+	require.Equal(t, 45, value)
+	require.Equal(t, 2, d.Decoder.Pos())
+	require.NoError(t, d.CheckTrailings())
+	require.Error(t, d.Decode(&value))
+	require.Equal(t, 5, d.Pos())
+}
+
+func TestStreamNumberLookaheadOffset(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		src  io.Reader
+		end  int64
+	}{
+		{"separate chunks", io.MultiReader(strings.NewReader("123"), strings.NewReader(" 45")), 3},
+		{"one chunk", strings.NewReader("123 45"), 4},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d := NewStreamDecoder(test.src)
+			var n int
+			require.NoError(t, d.Decode(&n))
+			require.Equal(t, 123, n)
+			require.Equal(t, test.end, d.InputOffset())
+			require.NoError(t, d.Decode(&n))
+			require.Equal(t, 45, n)
+			require.Equal(t, int64(6), d.InputOffset())
+		})
+	}
+}
+
+func TestStreamRepairedRecordOffset(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		chunks []string
+	}{
+		{"string", []string{"\"\xff\" 1"}},
+		{"object", []string{"{\"k\":\"\xff\"} 1"}},
+		{"split after comma", []string{"[\"\xff\",", "2] 1"}},
+	} {
+		for _, validate := range []bool{false, true} {
+			for _, copyString := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/validate=%v/copy=%v", tc.name, validate, copyString), func(t *testing.T) {
+					var readers []io.Reader
+					for _, chunk := range tc.chunks {
+						readers = append(readers, strings.NewReader(chunk))
+					}
+					raw := strings.Join(tc.chunks, "")
+					end := strings.LastIndexByte(raw, ' ')
+					wantPos := end
+					if validate {
+						wantPos = len(strings.ToValidUTF8(raw[:end], "\ufffd"))
+					}
+					d := NewStreamDecoder(io.MultiReader(readers...))
+					if validate {
+						d.ValidateString()
+					}
+					if copyString {
+						d.CopyString()
+					}
+					var first any
+					require.NoError(t, d.Decode(&first))
+					require.Equal(t, wantPos, d.Pos())
+					require.Equal(t, int64(end+1), d.InputOffset())
+					unread, err := io.ReadAll(d.Buffered())
+					require.NoError(t, err)
+					require.Equal(t, []byte("1"), unread)
+					var second int
+					require.NoError(t, d.Decode(&second))
+					require.Equal(t, 1, second)
+					require.Equal(t, int64(len(raw)), d.InputOffset())
+				})
+			}
 		}
 	}
 }

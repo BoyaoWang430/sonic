@@ -442,3 +442,38 @@ func TestGet_InvalidPathType(t *testing.T) {
 		s.GetByPath("a", -1)
 	}))
 }
+
+func TestBulkReadShallowCopyAfterAppend(t *testing.T) {
+	for _, src := range []string{"[1,2,3]", "{\"a\":1,\"b\":2,\"c\":3}"} {
+		for _, removeFirst := range []bool{false, true} {
+			n := NewRaw(src)
+			require.NoError(t, n.LoadAll())
+			if removeFirst {
+				_, err := n.UnsetByIndex(0)
+				require.NoError(t, err)
+			}
+			old := n
+			wantJSON, err := old.MarshalJSON()
+			require.NoError(t, err)
+			wantValues, err := old.Interface()
+			require.NoError(t, err)
+			wantNumbers, err := old.InterfaceUseNumber()
+			require.NoError(t, err)
+			if n.Type() == V_ARRAY {
+				require.NoError(t, n.Add(NewNumber("4")))
+			} else {
+				_, err := n.Set("d", NewNumber("4"))
+				require.NoError(t, err)
+			}
+			gotJSON, err := old.MarshalJSON()
+			require.NoError(t, err)
+			require.Equal(t, wantJSON, gotJSON)
+			gotValues, err := old.Interface()
+			require.NoError(t, err)
+			require.Equal(t, wantValues, gotValues)
+			gotNumbers, err := old.InterfaceUseNumber()
+			require.NoError(t, err)
+			require.Equal(t, wantNumbers, gotNumbers)
+		}
+	}
+}
