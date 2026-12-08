@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"math"
 	"strconv"
-	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -35,6 +34,7 @@ const (
 	_V_NODE_BASE   types.ValueType = 1 << 5
 	_V_LAZY        types.ValueType = 1 << 7
 	_V_RAW         types.ValueType = 1 << 8
+	_V_SHARED      types.ValueType = 1 << 9
 	_V_NUMBER                      = _V_NODE_BASE + 1
 	_V_ANY                         = _V_NODE_BASE + 2
 	_V_ARRAY_LAZY                  = _V_LAZY | types.V_ARRAY
@@ -60,12 +60,12 @@ type Node struct {
 	t types.ValueType
 	l uint
 	p unsafe.Pointer
-	m *sync.RWMutex
 }
 
 // UnmarshalJSON is just an adapter to json.Unmarshaler.
 // If you want better performance, use Searcher.GetByPath() directly
 func (self *Node) UnmarshalJSON(data []byte) (err error) {
+	bumpSyntaxErrEpoch()
 	if len(data) == 0 {
 		*self = Node{}
 		return nil
@@ -92,7 +92,13 @@ func (self *Node) UnmarshalJSON(data []byte) (err error) {
 //
 // Deprecated: not concurrent safe. Use TypeSafe instead
 func (self Node) Type() int {
-	return int(self.t & _MASK_LAZY & _MASK_RAW)
+	if self.t&_V_SHARED != 0 {
+		sr := (*sharedRawNode)(self.p)
+		if vt := atomic.LoadInt64(&sr.val.t); vt != 0 {
+			return int(vt & _MASK_LAZY)
+		}
+	}
+	return int(self.t & _MASK_LAZY)
 }
 
 // Type concurrently-safe returns json type represented by the node
@@ -109,11 +115,11 @@ func (self Node) Type() int {
 //	V_NUMBER = 33 (json value number )
 //	V_ANY    = 34 (golang interface{})
 func (self *Node) TypeSafe() int {
-	return int(self.loadt() & _MASK_LAZY & _MASK_RAW)
+	return int(self.loadt() & _MASK_LAZY)
 }
 
 func (self *Node) itype() types.ValueType {
-	return self.t & _MASK_LAZY & _MASK_RAW
+	return self.loadt() & _MASK_LAZY
 }
 
 // Exists returns false only if the self is nil or empty node V_NONE
@@ -139,11 +145,18 @@ func (self *Node) Valid() bool {
 func (self *Node) Check() error {
 	if self == nil {
 		return ErrNotExist
-	} else if self.loadt() != V_ERROR {
-		return nil
-	} else {
-		return self.errorValue()
 	}
+	if self.t&_V_SHARED != 0 {
+		sr := (*sharedRawNode)(self.p)
+		if atomic.LoadInt64(&sr.val.t) == V_ERROR {
+			return sr.val.errorValue()
+		}
+		return nil
+	}
+	if self.t != V_ERROR {
+		return nil
+	}
+	return self.errorValue()
 }
 
 // errorValue returns the error reported by a V_ERROR node. The sentinels
@@ -157,7 +170,7 @@ func (self *Node) errorValue() error {
 	case errUnsupportTypeNode:
 		return ErrUnsupportType
 	}
-	return &Node{t: self.t, l: self.l, p: self.p, m: self.m}
+	return &Node{t: self.t, l: self.l, p: self.p}
 }
 
 func (self *Node) checkFast() error {
@@ -174,6 +187,9 @@ func (self *Node) checkFast() error {
 //
 // Deprecated: not concurrent safe
 func (self Node) IsRaw() bool {
+	if self.t&_V_SHARED != 0 {
+		return atomic.LoadInt64(&(*sharedRawNode)(self.p).val.t) == 0
+	}
 	return self.t&_V_RAW != 0
 }
 
@@ -197,43 +213,94 @@ func (self *Node) Raw() (string, error) {
 	if self == nil {
 		return "", ErrNotExist
 	}
-	lock := self.rlock()
-	if !self.isRaw() {
-		if lock {
-			self.runlock()
+	if self.t&_V_SHARED != 0 {
+		sr := (*sharedRawNode)(self.p)
+		if atomic.LoadInt64(&sr.val.t) != 0 {
+			return sr.val.Raw()
 		}
+		return sr.raw, nil
+	}
+	if self.t&_V_RAW == 0 {
 		buf, err := self.MarshalJSON()
 		return rt.Mem2Str(buf), err
 	}
-	ret := self.toString()
-	if lock {
-		self.runlock()
-	}
-	return ret, nil
+	return self.toString(), nil
 }
 
-func (self *Node) checkRaw() error {
+func (self *Node) ensureReady() (*Node, error) {
+	if self == nil {
+		return nil, ErrNotExist
+	}
+	if self.t&_V_SHARED != 0 {
+		self = (*sharedRawNode)(self.p).materialize()
+	}
+	if self.t == V_ERROR {
+		return self, self.errorValue()
+	}
+	if self.t&_V_RAW != 0 {
+		self.parseRaw(false)
+		if self.t == V_ERROR {
+			return self, self.errorValue()
+		}
+	}
+	return self, nil
+}
+
+func (self *Node) detachSharedForMut() {
+	sr := (*sharedRawNode)(self.p)
+	if atomic.LoadInt64(&sr.val.t) != 0 {
+		*self = *sr.materialize()
+		return
+	}
+	parser := Parser{s: sr.raw, mode: parseModeLoadOnceRoot}
+	n, e := parser.Parse()
+	if e != 0 {
+		*self = *newSyntaxError(parser.syntaxError(e))
+		return
+	}
+	*self = n
+}
+
+func (self *Node) ensureReadyMut() error {
 	if self == nil {
 		return ErrNotExist
 	}
-
-	t := self.loadt()
-	if t == V_ERROR {
+	if self.t&_V_SHARED != 0 {
+		self.detachSharedForMut()
+	}
+	if self.t == V_ERROR {
 		return self.errorValue()
 	}
-
-	if t&_V_RAW != 0 {
+	if self.t&_V_RAW != 0 {
 		self.parseRaw(false)
+		if self.t == V_ERROR {
+			return self.errorValue()
+		}
 	}
+	return nil
+}
 
-	return self.checkFast()
+func (self *Node) shouldReadyMut(t types.ValueType) error {
+	if err := self.ensureReadyMut(); err != nil {
+		return err
+	}
+	if self.itype() != t {
+		return ErrUnsupportType
+	}
+	return nil
+}
+
+func (self *Node) checkRaw() error {
+	_, err := self.ensureReady()
+	return err
 }
 
 // Bool returns bool value represented by this node,
 // including types.V_TRUE|V_FALSE|V_NUMBER|V_STRING|V_ANY|V_NULL,
 // V_NONE will return error
 func (self *Node) Bool() (bool, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return false, err
 	}
 	switch self.t {
@@ -304,7 +371,8 @@ func (self *Node) Bool() (bool, error) {
 // including V_NUMBER|V_TRUE|V_FALSE|V_ANY|V_STRING
 // V_NONE it will return error
 func (self *Node) Int64() (int64, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return 0, err
 	}
 	switch self.t {
@@ -390,7 +458,8 @@ func floatToInt64(f float64) int64 {
 
 // StrictInt64 exports underlying int64 value, including V_NUMBER, V_ANY
 func (self *Node) StrictInt64() (int64, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return 0, err
 	}
 	switch self.t {
@@ -445,7 +514,8 @@ func castNumber(v bool) json.Number {
 // including V_NUMBER|V_TRUE|V_FALSE|V_ANY|V_STRING|V_NULL,
 // V_NONE it will return error
 func (self *Node) Number() (json.Number, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return json.Number(""), err
 	}
 	switch self.t {
@@ -512,7 +582,8 @@ func (self *Node) Number() (json.Number, error) {
 
 // Number exports underlying float64 value, including V_NUMBER, V_ANY of json.Number
 func (self *Node) StrictNumber() (json.Number, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return json.Number(""), err
 	}
 	switch self.t {
@@ -533,7 +604,8 @@ func (self *Node) StrictNumber() (json.Number, error) {
 // including V_NUMBER|V_TRUE|V_FALSE|V_ANY|V_STRING|V_NULL,
 // V_NONE it will return error
 func (self *Node) String() (string, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return "", err
 	}
 	switch self.t {
@@ -589,7 +661,8 @@ func (self *Node) String() (string, error) {
 // StrictString returns string value (unescaped), including V_STRING, V_ANY of string.
 // In other cases, it will return empty string.
 func (self *Node) StrictString() (string, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return "", err
 	}
 	switch self.t {
@@ -610,7 +683,8 @@ func (self *Node) StrictString() (string, error) {
 // including V_NUMBER|V_TRUE|V_FALSE|V_ANY|V_STRING|V_NULL,
 // V_NONE it will return error
 func (self *Node) Float64() (float64, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return 0.0, err
 	}
 	switch self.t {
@@ -676,7 +750,8 @@ func (self *Node) Float64() (float64, error) {
 }
 
 func (self *Node) StrictBool() (bool, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return false, err
 	}
 	switch self.t {
@@ -699,7 +774,8 @@ func (self *Node) StrictBool() (bool, error) {
 
 // Float64 exports underlying float64 value, including V_NUMBER, V_ANY
 func (self *Node) StrictFloat64() (float64, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return 0.0, err
 	}
 	switch self.t {
@@ -725,7 +801,8 @@ func (self *Node) StrictFloat64() (float64, error) {
 // Len returns children count of a array|object|string node
 // WARN: For partially loaded node, it also works but only counts the parsed children
 func (self *Node) Len() (int, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return 0, err
 	}
 	if self.t == types.V_ARRAY || self.t == types.V_OBJECT || self.t == _V_ARRAY_LAZY || self.t == _V_OBJECT_LAZY || self.t == types.V_STRING {
@@ -743,7 +820,8 @@ func (self *Node) len() int {
 
 // Cap returns malloc capacity of a array|object node for children
 func (self *Node) Cap() (int, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return 0, err
 	}
 	switch self.t {
@@ -766,25 +844,28 @@ func (self *Node) Cap() (int, error) {
 //
 // If self is V_NONE or V_NULL, it becomes V_OBJECT and sets the node at the key.
 func (self *Node) Set(key string, node Node) (bool, error) {
-	if self != nil && self.m == nil && self.t == (types.V_OBJECT|_V_RAW) {
-		if node.t == V_ERROR {
-			return false, node
+	if self != nil && self.t == (types.V_OBJECT|_V_RAW) {
+		if node.loadt() == V_ERROR {
+			return false, node.Check()
 		}
 		if exist, err, handled := self.trySetOnRawObject(key, node); handled {
 			return exist, err
 		}
 	}
 
-	if err := self.checkRaw(); err != nil {
+	if err := self.ensureReadyMut(); err != nil {
 		return false, err
 	}
 
 	// check the node, not use Check() to avoid unescape the node parameter
-	if node.t == V_ERROR {
-		return false, node
+	if node.loadt() == V_ERROR {
+		return false, node.Check()
 	}
 
 	if self.t == _V_NONE || self.t == types.V_NULL {
+		if self.t == _V_NONE {
+			bumpSyntaxErrEpoch()
+		}
 		*self = NewObject([]Pair{NewPair(key, node)})
 		return false, nil
 	} else if self.itype() != types.V_OBJECT {
@@ -803,7 +884,9 @@ func (self *Node) Set(key string, node Node) (bool, error) {
 			}
 		}
 		if self.len() == 0 {
-			*self = newObject(new(linkedPairs))
+			if self.p == nil || (*linkedPairs)(self.p).size != 0 || (*linkedPairs)(self.p).extra != nil {
+				*self = newObject(newDefaultLinkedPairs())
+			}
 		}
 		s := (*linkedPairs)(self.p)
 		s.Push(NewPair(key, node))
@@ -812,6 +895,9 @@ func (self *Node) Set(key string, node Node) (bool, error) {
 	}
 
 	*p = node
+	if !node.Exists() {
+		self.rebuildContainerTombs()
+	}
 	return true, nil
 }
 
@@ -822,7 +908,7 @@ func (self *Node) SetAny(key string, val interface{}) (bool, error) {
 
 // Unset REMOVE (soft) the node of given key under object parent, and reports if the key has existed.
 func (self *Node) Unset(key string) (bool, error) {
-	if err := self.should(types.V_OBJECT); err != nil {
+	if err := self.shouldReadyMut(types.V_OBJECT); err != nil {
 		return false, err
 	}
 	// NOTICE: must get accurate length before deduct
@@ -844,7 +930,7 @@ func (self *Node) Unset(key string) (bool, error) {
 //
 // The index must be within self's children.
 func (self *Node) SetByIndex(index int, node Node) (bool, error) {
-	if err := self.checkRaw(); err != nil {
+	if err := self.ensureReadyMut(); err != nil {
 		return false, err
 	}
 	if err := node.Check(); err != nil {
@@ -852,6 +938,9 @@ func (self *Node) SetByIndex(index int, node Node) (bool, error) {
 	}
 
 	if index == 0 && (self.t == _V_NONE || self.t == types.V_NULL) {
+		if self.t == _V_NONE {
+			bumpSyntaxErrEpoch()
+		}
 		*self = NewArray([]Node{node})
 		return false, nil
 	}
@@ -868,7 +957,33 @@ func (self *Node) SetByIndex(index int, node Node) (bool, error) {
 	}
 
 	*p = node
+	if !node.Exists() {
+		self.rebuildContainerTombs()
+	}
 	return true, nil
+}
+
+func (self *Node) rebuildContainerTombs() {
+	switch self.t {
+	case types.V_ARRAY:
+		if s := (*linkedNodes)(self.p); s != nil {
+			s.ensureExtra()
+			s.rebuildTombs()
+		}
+	case _V_ARRAY_LAZY:
+		_, st := self.getParserAndArrayStack()
+		st.v.ensureExtra()
+		st.v.rebuildTombs()
+	case types.V_OBJECT:
+		if s := (*linkedPairs)(self.p); s != nil {
+			s.ensureExtra()
+			s.rebuildTombs()
+		}
+	case _V_OBJECT_LAZY:
+		_, st := self.getParserAndObjectStack()
+		st.v.ensureExtra()
+		st.v.rebuildTombs()
+	}
 }
 
 // SetAny wraps val with V_ANY node, and SetByIndex() the node.
@@ -882,7 +997,10 @@ func (self *Node) SetAnyByIndex(index int, val interface{}) (bool, error) {
 // Use Unset() for object or Pop() for array instead.
 func (self *Node) UnsetByIndex(index int) (bool, error) {
 	if self != nil {
-		t := self.loadt()
+		if self.t&_V_SHARED != 0 {
+			self.detachSharedForMut()
+		}
+		t := self.t
 		if t == types.V_ARRAY {
 			if uint(index) >= self.l {
 				return false, ErrNotExist
@@ -912,7 +1030,7 @@ func (self *Node) UnsetByIndex(index int) (bool, error) {
 			return true, nil
 		}
 	}
-	if err := self.checkRaw(); err != nil {
+	if err := self.ensureReadyMut(); err != nil {
 		return false, err
 	}
 
@@ -959,11 +1077,14 @@ func (self *Node) UnsetByIndex(index int) (bool, error) {
 //
 // If self is V_NONE or V_NULL, it becomes V_ARRAY and sets the node at index 0.
 func (self *Node) Add(node Node) error {
-	if err := self.checkRaw(); err != nil {
+	if err := self.ensureReadyMut(); err != nil {
 		return err
 	}
 
 	if self != nil && (self.t == _V_NONE || self.t == types.V_NULL) {
+		if self.t == _V_NONE {
+			bumpSyntaxErrEpoch()
+		}
 		*self = NewArray([]Node{node})
 		return nil
 	}
@@ -984,7 +1105,7 @@ func (self *Node) Add(node Node) error {
 
 // Pop remove the last child of the V_Array or V_Object node.
 func (self *Node) Pop() error {
-	if err := self.checkRaw(); err != nil {
+	if err := self.ensureReadyMut(); err != nil {
 		return err
 	}
 
@@ -1030,7 +1151,7 @@ func (self *Node) Pop() error {
 //
 // WARN: this will change address of elements, which is a dangerous action.
 func (self *Node) Move(dst, src int) error {
-	if err := self.should(types.V_ARRAY); err != nil {
+	if err := self.shouldReadyMut(types.V_ARRAY); err != nil {
 		return err
 	}
 
@@ -1102,16 +1223,22 @@ func (self *Node) GetByPath(path ...interface{}) *Node {
 
 // Get loads given key of an object node on demands
 func (self *Node) Get(key string) *Node {
-	if self != nil && self.loadt() == types.V_OBJECT {
-		if self.l == 0 {
+	if self != nil {
+		if self.t&_V_SHARED != 0 {
+			self = (*sharedRawNode)(self.p).materialize()
+		}
+		if self.t == types.V_OBJECT {
+			if self.l == 0 {
+				return nil
+			}
+			if p, _ := (*linkedPairs)(self.p).Get(key); p != nil {
+				return &p.Value
+			}
 			return nil
 		}
-		if p, _ := (*linkedPairs)(self.p).Get(key); p != nil {
-			return &p.Value
-		}
-		return nil
 	}
-	if err := self.should(types.V_OBJECT); err != nil {
+	self, err := self.shouldReady(types.V_OBJECT)
+	if err != nil {
 		return unwrapError(err)
 	}
 	n, _ := self.skipKey(key)
@@ -1122,30 +1249,40 @@ func (self *Node) Get(key string) *Node {
 // node type CAN be either V_OBJECT or V_ARRAY
 func (self *Node) Index(idx int) *Node {
 	if self != nil {
-		t := self.loadt()
+		if self.t&_V_SHARED != 0 {
+			self = (*sharedRawNode)(self.p).materialize()
+		}
+		t := self.t
 		if t == types.V_ARRAY {
 			if uint(idx) >= self.l {
 				return nil
 			}
-			if p := (*linkedNodes)(self.p); p != nil && p.size == int(self.l) {
-				if idx < _DEFAULT_NODE_CAP {
+			p := (*linkedNodes)(self.p)
+			if p == nil {
+				return nil
+			}
+			if p.size == int(self.l) {
+				if idx < len(p.head) {
 					return &p.head[idx]
 				}
 				return p.At(idx)
 			}
-			return self.nodeAt(idx)
+			v, _ := p.NodeAtLive(idx, int(self.l))
+			return v
 		}
 		if t == types.V_OBJECT {
 			var pr *Pair
 			if uint(idx) < self.l {
-				if p := (*linkedPairs)(self.p); p != nil && p.size == int(self.l) {
-					if idx < _DEFAULT_NODE_CAP {
-						pr = &p.head[idx]
+				if p := (*linkedPairs)(self.p); p != nil {
+					if p.size == int(self.l) {
+						if idx < len(p.head) {
+							pr = &p.head[idx]
+						} else {
+							pr = p.At(idx)
+						}
 					} else {
-						pr = p.At(idx)
+						pr, _ = p.PairAtLive(idx, int(self.l))
 					}
-				} else {
-					pr = self.pairAt(idx)
 				}
 			}
 			if pr == nil {
@@ -1154,7 +1291,8 @@ func (self *Node) Index(idx int) *Node {
 			return &pr.Value
 		}
 	}
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return unwrapError(err)
 	}
 
@@ -1174,17 +1312,22 @@ func (self *Node) Index(idx int) *Node {
 	}
 }
 
-// IndexPair indexies pair at given idx,
-// node type MUST be either V_OBJECT
+// IndexPair indexes the pair at given live idx; node type MUST be V_OBJECT.
+//
+// WARN: The returned Pair's Key field must be treated as read-only. Mutating
+// Pair.Key directly invalidates the object's key index on indexed objects (>32
+// keys).
 func (self *Node) IndexPair(idx int) *Pair {
-	if err := self.should(types.V_OBJECT); err != nil {
+	self, err := self.shouldReady(types.V_OBJECT)
+	if err != nil {
 		return nil
 	}
 	return self.skipIndexPair(idx)
 }
 
 func (self *Node) indexOrGet(idx int, key string) (*Node, int) {
-	if err := self.should(types.V_OBJECT); err != nil {
+	self, err := self.shouldReady(types.V_OBJECT)
+	if err != nil {
 		return unwrapError(err), idx
 	}
 
@@ -1224,10 +1367,11 @@ func (self *Node) Map() (map[string]interface{}, error) {
 			return nil, ErrUnsupportType
 		}
 	}
-	if self.m == nil && self.loadt() == (types.V_OBJECT|_V_RAW) {
+	if self.t == (types.V_OBJECT | _V_RAW) {
 		self.parseRaw(true)
 	}
-	if err := self.should(types.V_OBJECT); err != nil {
+	self, err := self.shouldReady(types.V_OBJECT)
+	if err != nil {
 		return nil, err
 	}
 	if err := self.loadAllKey(false); err != nil {
@@ -1249,10 +1393,11 @@ func (self *Node) MapUseNumber() (map[string]interface{}, error) {
 			return nil, ErrUnsupportType
 		}
 	}
-	if self.m == nil && self.loadt() == (types.V_OBJECT|_V_RAW) {
+	if self.t == (types.V_OBJECT | _V_RAW) {
 		self.parseRaw(true)
 	}
-	if err := self.should(types.V_OBJECT); err != nil {
+	self, err := self.shouldReady(types.V_OBJECT)
+	if err != nil {
 		return nil, err
 	}
 	if err := self.loadAllKey(false); err != nil {
@@ -1272,7 +1417,8 @@ func (self *Node) MapUseNode() (map[string]Node, error) {
 			return nil, ErrUnsupportType
 		}
 	}
-	if err := self.should(types.V_OBJECT); err != nil {
+	self, err := self.shouldReady(types.V_OBJECT)
+	if err != nil {
 		return nil, err
 	}
 	if err := self.skipAllKey(); err != nil {
@@ -1301,7 +1447,7 @@ func (self *Node) unsafeMap() (*linkedPairs, error) {
 		return nil, err
 	}
 	if self.p == nil {
-		*self = newObject(new(linkedPairs))
+		*self = newObject(newDefaultLinkedPairs())
 	}
 	return (*linkedPairs)(self.p), nil
 }
@@ -1310,7 +1456,8 @@ func (self *Node) unsafeMap() (*linkedPairs, error) {
 // If recurse is true, it recursively sorts children's children as long as a V_OBJECT node is found.
 func (self *Node) SortKeys(recurse bool) error {
 	// check raw node first
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return err
 	}
 	if self.itype() == types.V_OBJECT {
@@ -1338,7 +1485,8 @@ func (self *Node) SortKeys(recurse bool) error {
 
 func (self *Node) sortKeys(recurse bool) (err error) {
 	// check raw node first
-	if err := self.checkRaw(); err != nil {
+	self, err = self.ensureReady()
+	if err != nil {
 		return err
 	}
 	ps, err := self.unsafeMap()
@@ -1381,10 +1529,11 @@ func (self *Node) Array() ([]interface{}, error) {
 			return nil, ErrUnsupportType
 		}
 	}
-	if self.m == nil && self.loadt() == (types.V_ARRAY|_V_RAW) {
+	if self.t == (types.V_ARRAY | _V_RAW) {
 		self.parseRaw(true)
 	}
-	if err := self.should(types.V_ARRAY); err != nil {
+	self, err := self.shouldReady(types.V_ARRAY)
+	if err != nil {
 		return nil, err
 	}
 	if err := self.loadAllIndex(false); err != nil {
@@ -1406,10 +1555,11 @@ func (self *Node) ArrayUseNumber() ([]interface{}, error) {
 			return nil, ErrUnsupportType
 		}
 	}
-	if self.m == nil && self.loadt() == (types.V_ARRAY|_V_RAW) {
+	if self.t == (types.V_ARRAY | _V_RAW) {
 		self.parseRaw(true)
 	}
-	if err := self.should(types.V_ARRAY); err != nil {
+	self, err := self.shouldReady(types.V_ARRAY)
+	if err != nil {
 		return nil, err
 	}
 	if err := self.loadAllIndex(false); err != nil {
@@ -1429,7 +1579,8 @@ func (self *Node) ArrayUseNode() ([]Node, error) {
 			return nil, ErrUnsupportType
 		}
 	}
-	if err := self.should(types.V_ARRAY); err != nil {
+	self, err := self.shouldReady(types.V_ARRAY)
+	if err != nil {
 		return nil, err
 	}
 	if err := self.skipAllIndex(); err != nil {
@@ -1458,18 +1609,23 @@ func (self *Node) unsafeArray() (*linkedNodes, error) {
 		return nil, err
 	}
 	if self.p == nil {
-		*self = newArray(new(linkedNodes))
+		*self = newArray(newDefaultLinkedNodes())
 	}
 	return (*linkedNodes)(self.p), nil
 }
 
 func (self *Node) Interface() (interface{}, error) {
-	if self != nil && self.m == nil && self.loadt()&_V_RAW != 0 {
+	if self == nil {
+		return nil, ErrNotExist
+	}
+	if self.t&_V_SHARED == 0 && self.t&_V_RAW != 0 {
 		self.parseRaw(true)
-	} else if err := self.checkRaw(); err != nil {
+	}
+	self, err := self.ensureReady()
+	if err != nil {
 		return nil, err
 	}
-	switch self.loadt() {
+	switch self.t {
 	case V_ERROR:
 		return nil, self.Check()
 	case types.V_NULL:
@@ -1521,12 +1677,17 @@ func (self *Node) packAny() interface{} {
 // InterfaceUseNumber works same with Interface()
 // except numeric nodes are cast to json.Number
 func (self *Node) InterfaceUseNumber() (interface{}, error) {
-	if self != nil && self.m == nil && self.loadt()&_V_RAW != 0 {
+	if self == nil {
+		return nil, ErrNotExist
+	}
+	if self.t&_V_SHARED == 0 && self.t&_V_RAW != 0 {
 		self.parseRaw(true)
-	} else if err := self.checkRaw(); err != nil {
+	}
+	self, err := self.ensureReady()
+	if err != nil {
 		return nil, err
 	}
-	switch self.loadt() {
+	switch self.t {
 	case V_ERROR:
 		return nil, self.Check()
 	case types.V_NULL:
@@ -1563,7 +1724,8 @@ func (self *Node) InterfaceUseNumber() (interface{}, error) {
 // InterfaceUseNode clone itself as a new node,
 // or its children as map[string]Node (or []Node)
 func (self *Node) InterfaceUseNode() (interface{}, error) {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return nil, err
 	}
 	switch self.t {
@@ -1595,35 +1757,49 @@ func (self *Node) LoadAll() error {
 // Load loads the node's children as parsed.
 // and ensure all its children can be READ concurrently (include its children's children)
 func (self *Node) Load() error {
+	if self == nil {
+		return ErrNotExist
+	}
+	if self.t&_V_SHARED != 0 {
+		return (*sharedRawNode)(self.p).materialize().Check()
+	}
 	switch self.t {
 	case _V_ARRAY_LAZY:
-		self.loadAllIndex(true)
+		return self.loadAllIndex(true)
 	case _V_OBJECT_LAZY:
-		self.loadAllKey(true)
+		return self.loadAllKey(true)
 	case V_ERROR:
 		return self.errorValue()
 	case V_NONE:
 		return nil
 	}
-	if self.m == nil {
-		self.m = new(sync.RWMutex)
-	}
-	return self.checkRaw()
-}
-
-/**---------------------------------- Internal Helper Methods ----------------------------------**/
-
-func (self *Node) should(t types.ValueType) error {
-	if err := self.checkRaw(); err != nil {
-		return err
-	}
-	if self.itype() != t {
-		return ErrUnsupportType
+	if self.t&_V_RAW != 0 {
+		self.parseRawConcurrent()
+		return self.checkFast()
 	}
 	return nil
 }
 
+/**---------------------------------- Internal Helper Methods ----------------------------------**/
+
+func (self *Node) shouldReady(t types.ValueType) (*Node, error) {
+	self, err := self.ensureReady()
+	if err != nil {
+		return nil, err
+	}
+	if self.itype() != t {
+		return nil, ErrUnsupportType
+	}
+	return self, nil
+}
+
+func (self *Node) should(t types.ValueType) error {
+	_, err := self.shouldReady(t)
+	return err
+}
+
 func (self *Node) nodeAt(i int) *Node {
+	self = self.resolveShared()
 	if self.isLazy() {
 		_, stack := self.getParserAndArrayStack()
 		return stack.v.At(i)
@@ -1636,6 +1812,7 @@ func (self *Node) nodeAt(i int) *Node {
 }
 
 func (self *Node) pairAt(i int) *Pair {
+	self = self.resolveShared()
 	if self.isLazy() {
 		_, stack := self.getParserAndObjectStack()
 		return stack.v.At(i)
@@ -1656,6 +1833,7 @@ func (self *Node) skipAllIndex() error {
 	parser.mode = parseModeSkipChildren
 	*self, err = parser.decodeArray(&stack.v)
 	if err != 0 {
+		bumpSyntaxErrEpoch()
 		return parser.ExportError(err)
 	}
 	return nil
@@ -1670,6 +1848,7 @@ func (self *Node) skipAllKey() error {
 	parser.mode = parseModeSkipChildren
 	*self, err = parser.decodeObject(&stack.v)
 	if err != 0 {
+		bumpSyntaxErrEpoch()
 		return parser.ExportError(err)
 	}
 	return nil
@@ -1754,11 +1933,20 @@ func (self *Node) loadAllIndex(loadOnce bool) error {
 	parser, stack := self.getParserAndArrayStack()
 	if !loadOnce {
 		parser.mode = parseModeEager
+		if stack.v.size == 0 {
+			*self, err = parser.decodeArrayEager()
+			if err != 0 {
+				bumpSyntaxErrEpoch()
+				return parser.ExportError(err)
+			}
+			return nil
+		}
 	} else {
 		parser.mode = parseModeLoadOnceRoot
 	}
 	*self, err = parser.decodeArray(&stack.v)
 	if err != 0 {
+		bumpSyntaxErrEpoch()
 		return parser.ExportError(err)
 	}
 	return nil
@@ -1772,11 +1960,21 @@ func (self *Node) loadAllKey(loadOnce bool) error {
 	parser, stack := self.getParserAndObjectStack()
 	if !loadOnce {
 		parser.mode = parseModeEager
+		if stack.v.size == 0 {
+			*self, err = parser.decodeObjectEager()
+			if err != 0 {
+				bumpSyntaxErrEpoch()
+				return parser.ExportError(err)
+			}
+			return nil
+		}
 	} else {
 		parser.mode = parseModeLoadOnceRoot
+		parser.sharedSlab = &stack.sharedSlab
 	}
 	*self, err = parser.decodeObject(&stack.v)
 	if err != 0 {
+		bumpSyntaxErrEpoch()
 		return parser.ExportError(err)
 	}
 	return nil
@@ -1816,7 +2014,10 @@ func (self *Node) removePairAt(i int) {
 }
 
 func (self *Node) nodeToInterface() (interface{}, error) {
-	switch self.loadt() {
+	if self.t&_V_SHARED != 0 {
+		self = (*sharedRawNode)(self.p).materialize()
+	}
+	switch self.t {
 	case types.V_NULL:
 		return nil, nil
 	case types.V_TRUE:
@@ -1837,7 +2038,10 @@ func (self *Node) nodeToInterface() (interface{}, error) {
 }
 
 func (self *Node) nodeToInterfaceUseNumber() (interface{}, error) {
-	switch self.loadt() {
+	if self.t&_V_SHARED != 0 {
+		self = (*sharedRawNode)(self.p).materialize()
+	}
+	switch self.t {
 	case types.V_NULL:
 		return nil, nil
 	case types.V_TRUE:
@@ -1857,6 +2061,21 @@ func (self *Node) nodeToInterfaceUseNumber() (interface{}, error) {
 	}
 }
 
+func resolveSharedChild(v *Node) (*Node, error) {
+	sr := (*sharedRawNode)(v.p)
+	if atomic.LoadInt64(&sr.val.t) == V_ERROR {
+		return nil, nil
+	}
+	m := sr.materialize()
+	if m.t == V_ERROR {
+		return nil, m.errorValue()
+	}
+	if m.t == V_NONE {
+		return nil, nil
+	}
+	return m, nil
+}
+
 func (self *Node) toGenericArray() ([]interface{}, error) {
 	nb := self.len()
 	if nb == 0 {
@@ -1866,15 +2085,27 @@ func (self *Node) toGenericArray() ([]interface{}, error) {
 		if s := (*linkedNodes)(self.p); s != nil {
 			total := s.visibleSlots(nb)
 			ret := make([]interface{}, 0, nb)
+			headCap := len(s.head)
 			headLen := total
-			if headLen > _DEFAULT_NODE_CAP {
-				headLen = _DEFAULT_NODE_CAP
+			if headLen > headCap {
+				headLen = headCap
 			}
 			for i := 0; i < headLen; i++ {
 				v := &s.head[i]
-				vt := v.loadt()
+				vt := v.t
 				if vt == V_NONE || vt == V_ERROR {
 					continue
+				}
+				if vt&_V_SHARED != 0 {
+					var err error
+					v, err = resolveSharedChild(v)
+					if err != nil {
+						return nil, err
+					}
+					if v == nil {
+						continue
+					}
+					vt = v.t
 				}
 				switch vt {
 				case types.V_STRING:
@@ -1899,18 +2130,28 @@ func (self *Node) toGenericArray() ([]interface{}, error) {
 					ret = append(ret, vv)
 				}
 			}
-			if total > _DEFAULT_NODE_CAP {
-				idx := _DEFAULT_NODE_CAP
-				for _, chunk := range s.tail {
+			if total > headCap && s.extra != nil {
+				idx := headCap
+				for _, chunk := range s.extra.tail {
 					limit := total - idx
 					if limit > _DEFAULT_NODE_CAP {
 						limit = _DEFAULT_NODE_CAP
 					}
 					for j := 0; j < limit; j++ {
 						v := &chunk[j]
-						vt := v.loadt()
+						vt := v.t
 						if vt == V_NONE || vt == V_ERROR {
 							continue
+						}
+						if vt&_V_SHARED != 0 {
+							var err error
+							v, err = resolveSharedChild(v)
+							if err != nil {
+								return nil, err
+							}
+							if v == nil {
+								continue
+							}
 						}
 						vv, err := v.nodeToInterface()
 						if err != nil {
@@ -1952,15 +2193,26 @@ func (self *Node) toGenericArrayUseNumber() ([]interface{}, error) {
 		if s := (*linkedNodes)(self.p); s != nil {
 			total := s.visibleSlots(nb)
 			ret := make([]interface{}, 0, nb)
+			headCap := len(s.head)
 			headLen := total
-			if headLen > _DEFAULT_NODE_CAP {
-				headLen = _DEFAULT_NODE_CAP
+			if headLen > headCap {
+				headLen = headCap
 			}
 			for i := 0; i < headLen; i++ {
 				v := &s.head[i]
-				vt := v.loadt()
+				vt := v.t
 				if vt == V_NONE || vt == V_ERROR {
 					continue
+				}
+				if vt&_V_SHARED != 0 {
+					var err error
+					v, err = resolveSharedChild(v)
+					if err != nil {
+						return nil, err
+					}
+					if v == nil {
+						continue
+					}
 				}
 				vv, err := v.nodeToInterfaceUseNumber()
 				if err != nil {
@@ -1968,18 +2220,28 @@ func (self *Node) toGenericArrayUseNumber() ([]interface{}, error) {
 				}
 				ret = append(ret, vv)
 			}
-			if total > _DEFAULT_NODE_CAP {
-				idx := _DEFAULT_NODE_CAP
-				for _, chunk := range s.tail {
+			if total > headCap && s.extra != nil {
+				idx := headCap
+				for _, chunk := range s.extra.tail {
 					limit := total - idx
 					if limit > _DEFAULT_NODE_CAP {
 						limit = _DEFAULT_NODE_CAP
 					}
 					for j := 0; j < limit; j++ {
 						v := &chunk[j]
-						vt := v.loadt()
+						vt := v.t
 						if vt == V_NONE || vt == V_ERROR {
 							continue
+						}
+						if vt&_V_SHARED != 0 {
+							var err error
+							v, err = resolveSharedChild(v)
+							if err != nil {
+								return nil, err
+							}
+							if v == nil {
+								continue
+							}
 						}
 						vv, err := v.nodeToInterfaceUseNumber()
 						if err != nil {
@@ -2046,21 +2308,34 @@ func (self *Node) toGenericObject() (map[string]interface{}, error) {
 	if !self.isLazy() {
 		if s := (*linkedPairs)(self.p); s != nil {
 			total := s.visibleSlots(nb)
+			headCap := len(s.head)
 			headLen := total
-			if headLen > _DEFAULT_NODE_CAP {
-				headLen = _DEFAULT_NODE_CAP
+			if headLen > headCap {
+				headLen = headCap
 			}
 			for i := 0; i < headLen; i++ {
 				p := &s.head[i]
-				vt := p.Value.loadt()
+				v := &p.Value
+				vt := v.t
 				if vt == V_NONE || vt == V_ERROR {
 					continue
 				}
+				if vt&_V_SHARED != 0 {
+					var err error
+					v, err = resolveSharedChild(v)
+					if err != nil {
+						return nil, err
+					}
+					if v == nil {
+						continue
+					}
+					vt = v.t
+				}
 				switch vt {
 				case types.V_STRING:
-					ret[p.Key] = p.Value.toString()
+					ret[p.Key] = v.toString()
 				case _V_NUMBER:
-					f, err := p.Value.toFloat64()
+					f, err := v.toFloat64()
 					if err != nil {
 						return nil, err
 					}
@@ -2072,31 +2347,43 @@ func (self *Node) toGenericObject() (map[string]interface{}, error) {
 				case types.V_FALSE:
 					ret[p.Key] = false
 				default:
-					vv, err := p.Value.nodeToInterface()
+					vv, err := v.nodeToInterface()
 					if err != nil {
 						return nil, err
 					}
 					ret[p.Key] = vv
 				}
 			}
-			if total > _DEFAULT_NODE_CAP {
-				rem := total - _DEFAULT_NODE_CAP
-				for _, chunk := range s.tail {
+			if total > headCap && s.extra != nil {
+				rem := total - headCap
+				for _, chunk := range s.extra.tail {
 					limit := rem
 					if limit > _DEFAULT_NODE_CAP {
 						limit = _DEFAULT_NODE_CAP
 					}
 					for j := 0; j < limit; j++ {
 						p := &chunk[j]
-						vt := p.Value.loadt()
+						v := &p.Value
+						vt := v.t
 						if vt == V_NONE || vt == V_ERROR {
 							continue
 						}
+						if vt&_V_SHARED != 0 {
+							var err error
+							v, err = resolveSharedChild(v)
+							if err != nil {
+								return nil, err
+							}
+							if v == nil {
+								continue
+							}
+							vt = v.t
+						}
 						switch vt {
 						case types.V_STRING:
-							ret[p.Key] = p.Value.toString()
+							ret[p.Key] = v.toString()
 						case _V_NUMBER:
-							f, err := p.Value.toFloat64()
+							f, err := v.toFloat64()
 							if err != nil {
 								return nil, err
 							}
@@ -2108,7 +2395,7 @@ func (self *Node) toGenericObject() (map[string]interface{}, error) {
 						case types.V_FALSE:
 							ret[p.Key] = false
 						default:
-							vv, err := p.Value.nodeToInterface()
+							vv, err := v.nodeToInterface()
 							if err != nil {
 								return nil, err
 							}
@@ -2148,36 +2435,59 @@ func (self *Node) toGenericObjectUseNumber() (map[string]interface{}, error) {
 	if !self.isLazy() {
 		if s := (*linkedPairs)(self.p); s != nil {
 			total := s.visibleSlots(nb)
+			headCap := len(s.head)
 			headLen := total
-			if headLen > _DEFAULT_NODE_CAP {
-				headLen = _DEFAULT_NODE_CAP
+			if headLen > headCap {
+				headLen = headCap
 			}
 			for i := 0; i < headLen; i++ {
 				p := &s.head[i]
-				vt := p.Value.loadt()
+				v := &p.Value
+				vt := v.t
 				if vt == V_NONE || vt == V_ERROR {
 					continue
 				}
-				vv, err := p.Value.nodeToInterfaceUseNumber()
+				if vt&_V_SHARED != 0 {
+					var err error
+					v, err = resolveSharedChild(v)
+					if err != nil {
+						return nil, err
+					}
+					if v == nil {
+						continue
+					}
+				}
+				vv, err := v.nodeToInterfaceUseNumber()
 				if err != nil {
 					return nil, err
 				}
 				ret[p.Key] = vv
 			}
-			if total > _DEFAULT_NODE_CAP {
-				rem := total - _DEFAULT_NODE_CAP
-				for _, chunk := range s.tail {
+			if total > headCap && s.extra != nil {
+				rem := total - headCap
+				for _, chunk := range s.extra.tail {
 					limit := rem
 					if limit > _DEFAULT_NODE_CAP {
 						limit = _DEFAULT_NODE_CAP
 					}
 					for j := 0; j < limit; j++ {
 						p := &chunk[j]
-						vt := p.Value.loadt()
+						v := &p.Value
+						vt := v.t
 						if vt == V_NONE || vt == V_ERROR {
 							continue
 						}
-						vv, err := p.Value.nodeToInterfaceUseNumber()
+						if vt&_V_SHARED != 0 {
+							var err error
+							v, err = resolveSharedChild(v)
+							if err != nil {
+								return nil, err
+							}
+							if v == nil {
+								continue
+							}
+						}
+						vv, err := v.nodeToInterfaceUseNumber()
 						if err != nil {
 							return nil, err
 						}
@@ -2358,6 +2668,11 @@ func NewString(v string) Node {
 // NewArray creates a node of type V_ARRAY,
 // using v as its underlying children
 func NewArray(v []Node) Node {
+	if len(v) <= _DEFAULT_NODE_CAP {
+		s := newDefaultLinkedNodes()
+		s.FromSlice(v)
+		return newArray(s)
+	}
 	s := new(linkedNodes)
 	s.FromSlice(v)
 	return newArray(s)
@@ -2382,6 +2697,11 @@ func (self *Node) setArray(v *linkedNodes) {
 // NewObject creates a node of type V_OBJECT,
 // using v as its underlying children
 func NewObject(v []Pair) Node {
+	if len(v) <= _DEFAULT_NODE_CAP {
+		s := newDefaultLinkedPairs()
+		s.FromSlice(v)
+		return newObject(s)
+	}
 	s := new(linkedPairs)
 	s.FromSlice(v)
 	return newObject(s)
@@ -2407,42 +2727,42 @@ func (self *Node) setObject(v *linkedPairs) {
 	self.p = unsafe.Pointer(v)
 }
 
-// parseRaw centralizes raw -> lazy / materialized / error state transitions and
-// concurrent read-only mutex acquisition & atomic state publication.
+// parseRaw centralizes unshared raw -> lazy / materialized / error state transitions.
 func (self *Node) parseRaw(full bool) {
-	// Capture the mutex before anything can overwrite *self, and release it
-	// through the captured value: on error *self is replaced, and a panic in
-	// the parser must not leave concurrent readers blocked forever.
-	m := self.m
-	if m != nil {
-		m.Lock()
-		defer m.Unlock()
+	if self.t&_V_SHARED != 0 {
+		(*sharedRawNode)(self.p).materialize()
+		return
 	}
-	if !self.isRaw() {
+	if self.t&_V_RAW == 0 {
 		return
 	}
 	parser := Parser{s: self.toString()}
-	if m != nil {
-		parser.mode = parseModeLoadOnceRoot
-	} else if full {
+	if full {
 		parser.mode = parseModeRawContainer
 	} else {
 		parser.mode = parseModeLazy
 	}
 	n, e := parser.Parse()
 	if e != 0 {
-		self.publishTransition(*newSyntaxError(parser.syntaxError(e)), m != nil)
+		*self = *newSyntaxError(parser.syntaxError(e))
 		return
 	}
-	self.publishTransition(n, m != nil)
+	*self = n
 }
 
-func (self *Node) publishTransition(n Node, shared bool) {
-	if !shared {
-		*self = n
+func (self *Node) parseRawConcurrent() {
+	if self.t&_V_SHARED != 0 {
+		(*sharedRawNode)(self.p).materialize()
 		return
 	}
-	self.l = n.l
-	self.p = n.p
-	atomic.StoreInt64(&self.t, n.t)
+	if self.t&_V_RAW == 0 {
+		return
+	}
+	parser := Parser{s: self.toString(), mode: parseModeLoadOnceRoot}
+	n, e := parser.Parse()
+	if e != 0 {
+		*self = *newSyntaxError(parser.syntaxError(e))
+		return
+	}
+	*self = n
 }

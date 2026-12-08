@@ -18,6 +18,7 @@ package ast
 
 import (
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 
 	"github.com/bytedance/sonic/internal/native/types"
@@ -96,10 +97,15 @@ func (self *Node) MarshalJSON() ([]byte, error) {
 		return bytesNull, nil
 	}
 
-	// fast path for raw node. A concurrent-read node (m != nil) can be
-	// materialized by another goroutine at any time, so its raw text must be
-	// read under the lock; the generic path below does that via encodeRaw.
-	if self.m == nil && self.isRaw() {
+	// fast path for raw node.
+	if self.t&_V_SHARED != 0 {
+		sr := (*sharedRawNode)(self.p)
+		if vt := atomic.LoadInt64(&sr.val.t); vt != 0 {
+			return sr.val.MarshalJSON()
+		}
+		return []byte(sr.raw), nil
+	}
+	if self.t&_V_RAW != 0 {
 		return []byte(self.toString()), nil
 	}
 
@@ -137,16 +143,21 @@ func freeBuffer(buf *[]byte) {
 }
 
 func (self *Node) encode(buf *[]byte) error {
-	return self.encodeFast(buf, self.loadt())
+	return self.encodeFast(buf, self.t)
 }
 
 func (self *Node) encodeFast(buf *[]byte, t types.ValueType) error {
-	if t&_V_RAW != 0 {
-		if self.m == nil {
-			*buf = append(*buf, self.toString()...)
-			return nil
+	if t&_V_SHARED != 0 {
+		sr := (*sharedRawNode)(self.p)
+		if vt := atomic.LoadInt64(&sr.val.t); vt != 0 {
+			return sr.val.encodeFast(buf, vt)
 		}
-		return self.encodeRaw(buf)
+		*buf = append(*buf, sr.raw...)
+		return nil
+	}
+	if t&_V_RAW != 0 {
+		*buf = append(*buf, self.toString()...)
+		return nil
 	}
 	switch int(t & _MASK_LAZY) {
 	case V_NONE:
@@ -181,20 +192,6 @@ func (self *Node) encodeFast(buf *[]byte, t types.ValueType) error {
 	default:
 		return ErrUnsupportType
 	}
-}
-
-func (self *Node) encodeRaw(buf *[]byte) error {
-	lock := self.rlock()
-	if !self.isRaw() {
-		self.runlock()
-		return self.encode(buf)
-	}
-	raw := self.toString()
-	if lock {
-		self.runlock()
-	}
-	*buf = append(*buf, raw...)
-	return nil
 }
 
 func (self *Node) encodeNull(buf *[]byte) error {
@@ -244,17 +241,45 @@ func (self *Node) encodeArray(buf *[]byte) error {
 	*buf = append(*buf, '[')
 
 	s := (*linkedNodes)(self.p)
-	total := s.visibleSlots(nb)
-	headLen := total
-	if headLen > _DEFAULT_NODE_CAP {
-		headLen = _DEFAULT_NODE_CAP
+	if s == nil {
+		*buf = append(*buf, ']')
+		return nil
+	}
+	head := s.head
+	if s.size == nb && nb <= len(head) {
+		head = head[:nb]
+		var started bool
+		for i := range head {
+			n := &head[i]
+			t := n.t
+			if t == _V_NONE || t == V_ERROR || (t&_V_SHARED != 0 && !n.Exists()) {
+				continue
+			}
+			if started {
+				*buf = append(*buf, ',')
+			}
+			started = true
+			if err := n.encodeFast(buf, t); err != nil {
+				return err
+			}
+		}
+		*buf = append(*buf, ']')
+		return nil
 	}
 
+	total := s.visibleSlots(nb)
+	headCap := len(head)
+	headLen := total
+	if headLen > headCap {
+		headLen = headCap
+	}
+	head = head[:headLen]
+
 	var started bool
-	for i := 0; i < headLen; i++ {
-		n := &s.head[i]
-		t := n.loadt()
-		if t == _V_NONE || t == V_ERROR {
+	for i := range head {
+		n := &head[i]
+		t := n.t
+		if t == _V_NONE || t == V_ERROR || (t&_V_SHARED != 0 && !n.Exists()) {
 			continue
 		}
 		if started {
@@ -265,17 +290,17 @@ func (self *Node) encodeArray(buf *[]byte) error {
 			return err
 		}
 	}
-	if total > _DEFAULT_NODE_CAP {
-		rem := total - _DEFAULT_NODE_CAP
-		for _, chunk := range s.tail {
+	if total > headCap && s.extra != nil {
+		rem := total - headCap
+		for _, chunk := range s.extra.tail {
 			limit := rem
 			if limit > _DEFAULT_NODE_CAP {
 				limit = _DEFAULT_NODE_CAP
 			}
 			for j := 0; j < limit; j++ {
 				n := &chunk[j]
-				t := n.loadt()
-				if t == _V_NONE || t == V_ERROR {
+				t := n.t
+				if t == _V_NONE || t == V_ERROR || (t&_V_SHARED != 0 && !n.Exists()) {
 					continue
 				}
 				if started {
@@ -323,17 +348,50 @@ func (self *Node) encodeObject(buf *[]byte) error {
 	*buf = append(*buf, '{')
 
 	s := (*linkedPairs)(self.p)
-	total := s.visibleSlots(nb)
-	headLen := total
-	if headLen > _DEFAULT_NODE_CAP {
-		headLen = _DEFAULT_NODE_CAP
+	if s == nil {
+		*buf = append(*buf, '}')
+		return nil
+	}
+	head := s.head
+	if s.size == nb && nb <= len(head) {
+		head = head[:nb]
+		var started bool
+		for i := range head {
+			n := &head[i]
+			t := n.Value.t
+			if t == _V_NONE || t == V_ERROR || (t&_V_SHARED != 0 && !n.Value.Exists()) {
+				continue
+			}
+			if started {
+				*buf = append(*buf, ',')
+			}
+			started = true
+			if len(n.Key) == 0 {
+				*buf = append(*buf, '"', '"', ':')
+			} else {
+				quoteKey(buf, n.Key)
+			}
+			if err := n.Value.encodeFast(buf, t); err != nil {
+				return err
+			}
+		}
+		*buf = append(*buf, '}')
+		return nil
 	}
 
+	total := s.visibleSlots(nb)
+	headCap := len(head)
+	headLen := total
+	if headLen > headCap {
+		headLen = headCap
+	}
+	head = head[:headLen]
+
 	var started bool
-	for i := 0; i < headLen; i++ {
-		n := &s.head[i]
-		t := n.Value.loadt()
-		if t == _V_NONE || t == V_ERROR {
+	for i := range head {
+		n := &head[i]
+		t := n.Value.t
+		if t == _V_NONE || t == V_ERROR || (t&_V_SHARED != 0 && !n.Value.Exists()) {
 			continue
 		}
 		if started {
@@ -349,17 +407,17 @@ func (self *Node) encodeObject(buf *[]byte) error {
 			return err
 		}
 	}
-	if total > _DEFAULT_NODE_CAP {
-		rem := total - _DEFAULT_NODE_CAP
-		for _, chunk := range s.tail {
+	if total > headCap && s.extra != nil {
+		rem := total - headCap
+		for _, chunk := range s.extra.tail {
 			limit := rem
 			if limit > _DEFAULT_NODE_CAP {
 				limit = _DEFAULT_NODE_CAP
 			}
 			for j := 0; j < limit; j++ {
 				n := &chunk[j]
-				t := n.Value.loadt()
-				if t == _V_NONE || t == V_ERROR {
+				t := n.Value.t
+				if t == _V_NONE || t == V_ERROR || (t&_V_SHARED != 0 && !n.Value.Exists()) {
 					continue
 				}
 				if started {
