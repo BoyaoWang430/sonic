@@ -251,8 +251,8 @@ func TestLoadAll(t *testing.T) {
 		t.Fatal(a1)
 	}
 	a.Value.LoadAll()
-	if l, _ := a1.Len(); a1.t != types.V_ARRAY || l != 1 {
-		t.Fatal(a1.t)
+	if l, _ := a1.Len(); a1.loadt() != types.V_ARRAY || l != 1 {
+		t.Fatal(a1.loadt())
 	}
 
 	b := root.pairAt(1)
@@ -274,7 +274,7 @@ func TestLoadAll(t *testing.T) {
 		t.Fatal(b1)
 	}
 	b.Value.LoadAll()
-	if l, _ := b1.Len(); b1.t != types.V_OBJECT || l != 1 {
+	if l, _ := b1.Len(); b1.loadt() != types.V_OBJECT || l != 1 {
 		t.Fatal(a1.Len())
 	}
 }

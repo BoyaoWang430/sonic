@@ -114,7 +114,7 @@ func (self *Node) trySetOnRawObject(key string, node Node) (exist bool, err erro
 			ti++
 		}
 		if ti == len(raw) {
-			lp := new(linkedPairs)
+			lp := newDefaultLinkedPairs()
 			lp.Push(Pair{Key: key, Value: node})
 			*self = Node{t: types.V_OBJECT, l: 1, p: unsafe.Pointer(lp)}
 			return false, nil, true
@@ -126,6 +126,7 @@ func (self *Node) trySetOnRawObject(key string, node Node) (exist bool, err erro
 
 	orig := *self
 	st := new(parseObjectStack)
+	st.v.head = st.headBuf[:]
 	st.parser.s = raw
 	st.parser.p = wi
 	self.t = _V_OBJECT_LAZY
@@ -134,7 +135,7 @@ func (self *Node) trySetOnRawObject(key string, node Node) (exist bool, err erro
 	p, _ := self.skipKeyLazy(key, 0)
 	if p != nil && p.t == V_ERROR {
 		*self = orig
-		return false, &Node{t: p.t, l: p.l, p: p.p, m: p.m}, true
+		return false, &Node{t: p.t, l: p.l, p: p.p}, true
 	}
 	if !p.Exists() {
 		if self.isLazy() {
@@ -144,7 +145,7 @@ func (self *Node) trySetOnRawObject(key string, node Node) (exist bool, err erro
 			}
 		}
 		if self.len() == 0 {
-			*self = newObject(new(linkedPairs))
+			*self = newObject(newDefaultLinkedPairs())
 		}
 		s := (*linkedPairs)(self.p)
 		s.Push(NewPair(key, node))
@@ -152,6 +153,9 @@ func (self *Node) trySetOnRawObject(key string, node Node) (exist bool, err erro
 		return false, nil, true
 	}
 	*p = node
+	if !node.Exists() {
+		self.rebuildContainerTombs()
+	}
 	return true, nil, true
 }
 

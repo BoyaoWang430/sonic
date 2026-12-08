@@ -21,6 +21,7 @@ package ast
 import (
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/bytedance/sonic/internal/native/types"
@@ -40,6 +41,13 @@ func newErrorPair(err SyntaxError) *Pair {
 
 // Error returns error message if the node is invalid
 func (self Node) Error() string {
+	if self.t&_V_SHARED != 0 {
+		sr := (*sharedRawNode)(self.p)
+		if atomic.LoadInt64(&sr.val.t) == V_ERROR {
+			return *(*string)(sr.val.p)
+		}
+		return ""
+	}
 	if self.t != V_ERROR {
 		return ""
 	} else {
@@ -47,7 +55,14 @@ func (self Node) Error() string {
 	}
 }
 
+var astSyntaxErrEpoch uint64
+
+func bumpSyntaxErrEpoch() {
+	atomic.AddUint64(&astSyntaxErrEpoch, 1)
+}
+
 func newSyntaxError(err SyntaxError) *Node {
+	bumpSyntaxErrEpoch()
 	msg := err.Description()
 	return &Node{
 		t: V_ERROR,

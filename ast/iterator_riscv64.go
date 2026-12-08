@@ -38,7 +38,8 @@ func NewPair(key string, val Node) Pair {
 
 // Values returns iterator for array's children traversal
 func (self *Node) Values() (ListIterator, error) {
-	if err := self.should(types.V_ARRAY); err != nil {
+	self, err := self.shouldReady(types.V_ARRAY)
+	if err != nil {
 		return ListIterator{}, err
 	}
 	return self.values(), nil
@@ -50,7 +51,8 @@ func (self *Node) values() ListIterator {
 
 // Properties returns iterator for object's children traversal
 func (self *Node) Properties() (ObjectIterator, error) {
-	if err := self.should(types.V_OBJECT); err != nil {
+	self, err := self.shouldReady(types.V_OBJECT)
+	if err != nil {
 		return ObjectIterator{}, err
 	}
 	return self.properties(), nil
@@ -61,8 +63,9 @@ func (self *Node) properties() ObjectIterator {
 }
 
 type Iterator struct {
-	i int
-	p *Node
+	i    int
+	slot int
+	p    *Node
 }
 
 func (self *Iterator) Pos() int {
@@ -76,7 +79,32 @@ func (self *Iterator) Len() int {
 // HasNext reports if it is the end of iteration or has error.
 func (self *Iterator) HasNext() bool {
 	if !self.p.isLazy() {
-		return self.p.Valid() && self.i < self.p.len()
+		if !self.p.Valid() || self.i >= self.p.len() {
+			return false
+		}
+		if self.p.t == types.V_ARRAY {
+			s := (*linkedNodes)(self.p.p)
+			for s != nil && self.slot < s.size {
+				if s.At(self.slot).Exists() {
+					return true
+				}
+				self.slot++
+			}
+			self.i = self.p.len()
+			return false
+		}
+		if self.p.t == types.V_OBJECT {
+			s := (*linkedPairs)(self.p.p)
+			for s != nil && self.slot < s.size {
+				if n := s.At(self.slot); n != nil && n.Value.Exists() {
+					return true
+				}
+				self.slot++
+			}
+			self.i = self.p.len()
+			return false
+		}
+		return false
 	} else if self.p.t == _V_ARRAY_LAZY {
 		return self.p.skipNextNode().Valid()
 	} else if self.p.t == _V_OBJECT_LAZY {
@@ -100,17 +128,51 @@ type ObjectIterator struct {
 }
 
 func (self *ListIterator) next() *Node {
+	if !self.p.isLazy() {
+		if !self.p.Valid() || self.i >= self.p.len() {
+			return nil
+		}
+		s := (*linkedNodes)(self.p.p)
+		if s == nil {
+			return nil
+		}
+		for self.slot < s.size {
+			n := s.At(self.slot)
+			self.slot++
+			if n.Exists() {
+				self.i++
+				return n
+			}
+		}
+		self.i = self.p.len()
+		return nil
+	}
 next_start:
 	if !self.HasNext() {
 		return nil
-	} else {
-		n := self.p.nodeAt(self.i)
-		self.i++
-		if !n.Exists() {
-			goto next_start
-		}
-		return n
 	}
+	var n *Node
+	if !self.p.isLazy() {
+		// HasNext just finalized the lazy container on its last element.
+		s := (*linkedNodes)(self.p.p)
+		for s != nil && self.slot < s.size {
+			cand := s.At(self.slot)
+			self.slot++
+			if cand.Exists() {
+				n = cand
+				break
+			}
+		}
+	} else {
+		_, stack := self.p.getParserAndArrayStack()
+		n = stack.v.At(self.slot)
+		self.slot++
+	}
+	self.i++
+	if !n.Exists() {
+		goto next_start
+	}
+	return n
 }
 
 // Next scans through children of underlying V_ARRAY,
@@ -125,17 +187,51 @@ func (self *ListIterator) Next(v *Node) bool {
 }
 
 func (self *ObjectIterator) next() *Pair {
+	if !self.p.isLazy() {
+		if !self.p.Valid() || self.i >= self.p.len() {
+			return nil
+		}
+		s := (*linkedPairs)(self.p.p)
+		if s == nil {
+			return nil
+		}
+		for self.slot < s.size {
+			n := s.At(self.slot)
+			self.slot++
+			if n != nil && n.Value.Exists() {
+				self.i++
+				return n
+			}
+		}
+		self.i = self.p.len()
+		return nil
+	}
 next_start:
 	if !self.HasNext() {
 		return nil
-	} else {
-		n := self.p.pairAt(self.i)
-		self.i++
-		if n == nil || !n.Value.Exists() {
-			goto next_start
-		}
-		return n
 	}
+	var n *Pair
+	if !self.p.isLazy() {
+		// HasNext just finalized the lazy container on its last element.
+		s := (*linkedPairs)(self.p.p)
+		for s != nil && self.slot < s.size {
+			cand := s.At(self.slot)
+			self.slot++
+			if cand != nil && cand.Value.Exists() {
+				n = cand
+				break
+			}
+		}
+	} else {
+		_, stack := self.p.getParserAndObjectStack()
+		n = stack.v.At(self.slot)
+		self.slot++
+	}
+	self.i++
+	if n == nil || !n.Value.Exists() {
+		goto next_start
+	}
+	return n
 }
 
 // Next scans through children of underlying V_OBJECT,
@@ -175,9 +271,10 @@ type Scanner func(path Sequence, node *Node) bool
 // Especially, if the node is not V_ARRAY or V_OBJECT,
 // the node itself will be returned and Sequence.Index == -1.
 //
-// NOTICE: An unset node WON'T trigger sc, but its index still counts into Path.Index
+// NOTICE: An unset node WON'T trigger sc, and does not count into Path.Index.
 func (self *Node) ForEach(sc Scanner) error {
-	if err := self.checkRaw(); err != nil {
+	self, err := self.ensureReady()
+	if err != nil {
 		return err
 	}
 	switch self.itype() {
