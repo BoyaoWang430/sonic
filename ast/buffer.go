@@ -18,24 +18,148 @@ package ast
 
 import (
 	"sort"
-	"sync"
+	"sync/atomic"
 	"unsafe"
 )
 
 type nodeChunk [_DEFAULT_NODE_CAP]Node
 
+func insertTomb(tombs []int32, slot int32) []int32 {
+	n := len(tombs)
+	if n == 0 || slot > tombs[n-1] {
+		return append(tombs, slot)
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if tombs[mid] < slot {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < n && tombs[lo] == slot {
+		return tombs
+	}
+	tombs = append(tombs, 0)
+	copy(tombs[lo+1:], tombs[lo:])
+	tombs[lo] = slot
+	return tombs
+}
+
+func removeTomb(tombs []int32, slot int32) []int32 {
+	n := len(tombs)
+	if n == 0 || slot > tombs[n-1] || slot < tombs[0] {
+		return tombs
+	}
+	lo, hi := 0, n
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if tombs[mid] < slot {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < n && tombs[lo] == slot {
+		copy(tombs[lo:], tombs[lo+1:])
+		return tombs[:n-1]
+	}
+	return tombs
+}
+
+// resolveLiveSlot maps liveIdx (0 <= liveIdx < size - len(tombs)) to its
+// physical slot index using the strictly ascending tombstone slice in O(log k).
+func resolveLiveSlot(tombs []int32, liveIdx int) int {
+	k := len(tombs)
+	if k <= 8 {
+		slot := liveIdx
+		for _, t := range tombs {
+			if int(t) <= slot {
+				slot++
+			} else {
+				break
+			}
+		}
+		return slot
+	}
+	lo, hi := 0, k
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if int(tombs[mid])-mid <= liveIdx {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	return liveIdx + lo
+}
+
+type nodesExtra struct {
+	tail       []*nodeChunk
+	tailBuf    [2]*nodeChunk
+	tombs      []int32
+	tombsEpoch uint64
+	tombsInit  bool
+}
+
+func (ex *nodesExtra) growTailLength(l int) {
+	if l <= len(ex.tail) {
+		return
+	}
+	if ex.tail == nil && l <= len(ex.tailBuf) {
+		ex.tail = ex.tailBuf[:l]
+		return
+	}
+	c := cap(ex.tail)
+	for c < l {
+		c += 1 + c>>_APPEND_GROW_SHIFT
+	}
+	if c == cap(ex.tail) {
+		ex.tail = ex.tail[:l]
+		return
+	}
+	tmp := make([]*nodeChunk, l, c)
+	copy(tmp, ex.tail)
+	ex.tail = tmp
+}
+
 type linkedNodes struct {
-	head    nodeChunk
-	tail    []*nodeChunk
-	tailBuf [2]*nodeChunk
-	size    int
+	head  []Node
+	extra *nodesExtra
+	size  int
+}
+
+type defaultLinkedNodes struct {
+	v       linkedNodes
+	headBuf nodeChunk
+}
+
+func newDefaultLinkedNodes() *linkedNodes {
+	s := new(defaultLinkedNodes)
+	s.v.head = s.headBuf[:]
+	return &s.v
+}
+
+func (self *linkedNodes) ensureExtra() *nodesExtra {
+	if self.extra == nil {
+		self.extra = new(nodesExtra)
+	}
+	return self.extra
 }
 
 func (self *linkedNodes) Cap() int {
 	if self == nil {
 		return 0
 	}
-	return (len(self.tail) + 1) * _DEFAULT_NODE_CAP
+	c := len(self.head)
+	if c == 0 && self.extra == nil {
+		return _DEFAULT_NODE_CAP
+	}
+	if self.extra != nil {
+		c += len(self.extra.tail) * _DEFAULT_NODE_CAP
+	}
+	return c
 }
 
 func (self *linkedNodes) Len() int {
@@ -46,15 +170,17 @@ func (self *linkedNodes) Len() int {
 }
 
 func (self *linkedNodes) At(i int) *Node {
-	if self == nil {
+	if self == nil || uint(i) >= uint(self.size) {
 		return nil
 	}
-	if i >= 0 && i < self.size && i < _DEFAULT_NODE_CAP {
+	if i < len(self.head) {
 		return &self.head[i]
-	} else if i >= _DEFAULT_NODE_CAP && i < self.size {
-		a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-		if a < len(self.tail) {
-			return &self.tail[a][b]
+	}
+	if self.extra != nil {
+		off := i - len(self.head)
+		a, b := off/_DEFAULT_NODE_CAP, off%_DEFAULT_NODE_CAP
+		if a < len(self.extra.tail) {
+			return &self.extra.tail[a][b]
 		}
 	}
 	return nil
@@ -69,6 +195,14 @@ func (self *linkedNodes) NodeAtLive(liveIdx int, liveCount int) (*Node, int) {
 	}
 	if self.size == liveCount {
 		return self.At(liveIdx), liveIdx
+	}
+	if ex := self.extra; ex != nil && ex.tombsInit && len(ex.tombs) > 0 &&
+		ex.tombsEpoch == atomic.LoadUint64(&astSyntaxErrEpoch) &&
+		self.size-len(ex.tombs) == liveCount {
+		slot := resolveLiveSlot(ex.tombs, liveIdx)
+		if v := self.At(slot); v != nil && v.Exists() {
+			return v, slot
+		}
 	}
 	for slot := 0; slot < self.size; slot++ {
 		v := self.At(slot)
@@ -107,12 +241,37 @@ func (self *linkedNodes) visiblePrefixSlots(liveCount int) int {
 // UnsetLive marks the liveIdx-th existing element empty without moving sibling
 // Node addresses and reports whether an element was removed.
 func (self *linkedNodes) UnsetLive(liveIdx int, liveCount int) bool {
-	node, _ := self.NodeAtLive(liveIdx, liveCount)
+	node, slot := self.NodeAtLive(liveIdx, liveCount)
 	if node == nil {
 		return false
 	}
 	*node = Node{}
+	ex := self.syncTombs()
+	ex.tombs = insertTomb(ex.tombs, int32(slot))
 	return true
+}
+
+func (self *linkedNodes) syncTombs() *nodesExtra {
+	ex := self.ensureExtra()
+	if !ex.tombsInit || ex.tombsEpoch != atomic.LoadUint64(&astSyntaxErrEpoch) {
+		self.rebuildTombs()
+	}
+	return ex
+}
+
+func (self *linkedNodes) rebuildTombs() {
+	if self.extra == nil {
+		return
+	}
+	cur := atomic.LoadUint64(&astSyntaxErrEpoch)
+	self.extra.tombs = self.extra.tombs[:0]
+	for i := 0; i < self.size; i++ {
+		if !self.At(i).Exists() {
+			self.extra.tombs = append(self.extra.tombs, int32(i))
+		}
+	}
+	self.extra.tombsEpoch = cur
+	self.extra.tombsInit = true
 }
 
 func (self *linkedNodes) MoveOne(source int, target int) {
@@ -137,118 +296,169 @@ func (self *linkedNodes) MoveOne(source int, target int) {
 	}
 	// set target
 	*self.At(target) = n
+	if self.extra != nil && self.extra.tombsInit {
+		self.rebuildTombs()
+	}
 }
 
 func (self *linkedNodes) Pop() {
 	if self == nil || self.size == 0 {
 		return
 	}
-	self.Set(self.size-1, Node{})
+	last := self.size - 1
+	self.setRaw(last, Node{})
 	self.size--
+	if self.extra != nil && self.extra.tombsInit {
+		if n := len(self.extra.tombs); n > 0 && int(self.extra.tombs[n-1]) == last {
+			self.extra.tombs = self.extra.tombs[:n-1]
+		}
+	}
 }
 
 func (self *linkedNodes) Push(v Node) {
 	i := self.size
-	if i < _DEFAULT_NODE_CAP {
+	if i < len(self.head) {
 		self.head[i] = v
 		self.size = i + 1
+		if !v.Exists() {
+			ex := self.syncTombs()
+			ex.tombs = insertTomb(ex.tombs, int32(i))
+		}
 		return
 	}
 	self.Set(i, v)
 }
 
 func (self *linkedNodes) Set(i int, v Node) {
-	if i < _DEFAULT_NODE_CAP {
+	oldSize := self.size
+	self.setRaw(i, v)
+	if oldSize < i {
+		ex := self.syncTombs()
+		for gap := oldSize; gap < i; gap++ {
+			ex.tombs = insertTomb(ex.tombs, int32(gap))
+		}
+	}
+	if !v.Exists() {
+		ex := self.syncTombs()
+		ex.tombs = insertTomb(ex.tombs, int32(i))
+	} else if ex := self.extra; ex != nil && ex.tombsInit {
+		if ex.tombsEpoch != atomic.LoadUint64(&astSyntaxErrEpoch) {
+			self.rebuildTombs()
+		} else if len(ex.tombs) > 0 {
+			ex.tombs = removeTomb(ex.tombs, int32(i))
+		}
+	}
+}
+
+func (self *linkedNodes) setRaw(i int, v Node) {
+	if len(self.head) == 0 && self.extra == nil {
+		self.head = new(nodeChunk)[:]
+	}
+	headLen := len(self.head)
+	if i < headLen {
 		self.head[i] = v
 		if self.size <= i {
 			self.size = i + 1
 		}
 		return
 	}
-	a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-	if a < 0 {
-		self.head[b] = v
-	} else {
-		self.growTailLength(a + 1)
-		var n = &self.tail[a]
-		if *n == nil {
-			*n = new(nodeChunk)
-		}
-		(*n)[b] = v
+	off := i - headLen
+	a, b := off/_DEFAULT_NODE_CAP, off%_DEFAULT_NODE_CAP
+	ex := self.ensureExtra()
+	ex.growTailLength(a + 1)
+	n := &ex.tail[a]
+	if *n == nil {
+		*n = new(nodeChunk)
 	}
+	(*n)[b] = v
 	if self.size <= i {
 		self.size = i + 1
 	}
 }
 
-func (self *linkedNodes) growTailLength(l int) {
-	if l <= len(self.tail) {
-		return
-	}
-	if self.tail == nil && l <= len(self.tailBuf) {
-		self.tail = self.tailBuf[:l]
-		return
-	}
-	c := cap(self.tail)
-	for c < l {
-		c += 1 + c>>_APPEND_GROW_SHIFT
-	}
-	if c == cap(self.tail) {
-		self.tail = self.tail[:l]
-		return
-	}
-	tmp := make([]*nodeChunk, l, c)
-	copy(tmp, self.tail)
-	self.tail = tmp
-}
-
 func (self *linkedNodes) ToSlice(con []Node) {
-	if len(con) < self.size {
+	if len(con) < self.size || self.size == 0 {
 		return
 	}
-	i := (self.size - 1)
-	a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-	if a < 0 {
-		copy(con, self.head[:b+1])
+	headN := self.size
+	if headN > len(self.head) {
+		headN = len(self.head)
+	}
+	copy(con, self.head[:headN])
+	rem := self.size - headN
+	if rem <= 0 || self.extra == nil {
 		return
-	} else {
-		copy(con, self.head[:])
-		con = con[_DEFAULT_NODE_CAP:]
 	}
-
-	for i := 0; i < a; i++ {
-		copy(con, self.tail[i][:])
-		con = con[_DEFAULT_NODE_CAP:]
+	con = con[headN:]
+	for _, chunk := range self.extra.tail {
+		limit := rem
+		if limit > _DEFAULT_NODE_CAP {
+			limit = _DEFAULT_NODE_CAP
+		}
+		copy(con, chunk[:limit])
+		con = con[limit:]
+		rem -= limit
+		if rem <= 0 {
+			break
+		}
 	}
-	copy(con, self.tail[a][:b+1])
 }
 
 func (self *linkedNodes) FromSlice(con []Node) {
+	if self.extra != nil {
+		self.extra.tombs = self.extra.tombs[:0]
+		self.extra.tombsInit = false
+		for i := range self.extra.tail {
+			self.extra.tail[i] = nil
+		}
+		self.extra.tail = self.extra.tail[:0]
+	}
 	self.size = len(con)
-	i := self.size - 1
-	a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-	if a < 0 {
-		copy(self.head[:b+1], con)
+	if self.size == 0 {
 		return
+	}
+	for idx := range con {
+		if !con[idx].Exists() {
+			ex := self.ensureExtra()
+			if !ex.tombsInit {
+				ex.tombsEpoch = atomic.LoadUint64(&astSyntaxErrEpoch)
+				ex.tombsInit = true
+			}
+			ex.tombs = append(ex.tombs, int32(idx))
+		}
+	}
+	if len(self.head) == 0 {
+		if self.size <= _DEFAULT_NODE_CAP {
+			self.head = new(nodeChunk)[:]
+		} else {
+			self.head = make([]Node, self.size)
+		}
+	}
+	headLen := len(self.head)
+	if self.size <= headLen {
+		copy(self.head[:self.size], con)
+		return
+	}
+	copy(self.head, con[:headLen])
+	con = con[headLen:]
+	nChunks := (len(con) + _DEFAULT_NODE_CAP - 1) / _DEFAULT_NODE_CAP
+	ex := self.ensureExtra()
+	if cap(ex.tail) < nChunks {
+		c := nChunks + nChunks>>_APPEND_GROW_SHIFT
+		ex.tail = make([]*nodeChunk, nChunks, c)
 	} else {
-		copy(self.head[:], con)
-		con = con[_DEFAULT_NODE_CAP:]
+		ex.tail = ex.tail[:nChunks]
 	}
-
-	if cap(self.tail) <= a {
-		c := (a + 1) + (a+1)>>_APPEND_GROW_SHIFT
-		self.tail = make([]*nodeChunk, a+1, c)
+	for i := 0; i < nChunks; i++ {
+		chunk := new(nodeChunk)
+		limit := len(con)
+		if limit > _DEFAULT_NODE_CAP {
+			limit = _DEFAULT_NODE_CAP
+		}
+		copy(chunk[:limit], con[:limit])
+		ex.tail[i] = chunk
+		con = con[limit:]
 	}
-	self.tail = self.tail[:a+1]
-
-	for i := 0; i < a; i++ {
-		self.tail[i] = new(nodeChunk)
-		copy(self.tail[i][:], con)
-		con = con[_DEFAULT_NODE_CAP:]
-	}
-
-	self.tail[a] = new(nodeChunk)
-	copy(self.tail[a][:b+1], con)
 }
 
 type pairChunk [_DEFAULT_NODE_CAP]Pair
@@ -258,64 +468,110 @@ const _L_TOMBSTONE = ^uint(0)
 var tombstonePair = Pair{Value: Node{t: _V_NONE, l: _L_TOMBSTONE}}
 
 func (self *Pair) isUnset() bool {
-	return self.Value.loadt() == _V_NONE && self.Value.l == _L_TOMBSTONE
+	return self.Value.t == _V_NONE && self.Value.l == _L_TOMBSTONE
+}
+
+type pairsExtra struct {
+	tail       []*pairChunk
+	tailBuf    [2]*pairChunk
+	tombs      []int32
+	tombsEpoch uint64
+	tombsInit  bool
+	hasDupKey  bool
+}
+
+func (ex *pairsExtra) growTailLength(l int) {
+	if l <= len(ex.tail) {
+		return
+	}
+	if ex.tail == nil && l <= len(ex.tailBuf) {
+		ex.tail = ex.tailBuf[:l]
+		return
+	}
+	c := cap(ex.tail)
+	for c < l {
+		c += 1 + c>>_APPEND_GROW_SHIFT
+	}
+	if c == cap(ex.tail) {
+		ex.tail = ex.tail[:l]
+		return
+	}
+	tmp := make([]*pairChunk, l, c)
+	copy(tmp, ex.tail)
+	ex.tail = tmp
 }
 
 type linkedPairs struct {
-	index   map[string]int
-	head    pairChunk
-	tail    []*pairChunk
-	tailBuf [2]*pairChunk
-	muBuf   [4]sync.RWMutex
-	muUsed  int
-	size    int
+	index map[string]int
+	head  []Pair
+	extra *pairsExtra
+	size  int
 }
 
-func (self *linkedPairs) allocMutex() *sync.RWMutex {
-	if self.muUsed < len(self.muBuf) {
-		m := &self.muBuf[self.muUsed]
-		self.muUsed++
-		return m
+type defaultLinkedPairs struct {
+	v       linkedPairs
+	headBuf pairChunk
+}
+
+func newDefaultLinkedPairs() *linkedPairs {
+	s := new(defaultLinkedPairs)
+	s.v.head = s.headBuf[:]
+	return &s.v
+}
+
+func (self *linkedPairs) ensureExtra() *pairsExtra {
+	if self.extra == nil {
+		self.extra = new(pairsExtra)
 	}
-	return new(sync.RWMutex)
+	return self.extra
 }
 
 func (self *linkedPairs) BuildIndex() {
 	if self.index == nil {
 		self.index = make(map[string]int, self.size)
+	} else if len(self.index) > 0 {
+		for k := range self.index {
+			delete(self.index, k)
+		}
+	}
+	if self.extra != nil {
+		self.extra.hasDupKey = false
 	}
 	n := self.size
-	if n <= _DEFAULT_NODE_CAP {
-		for i := 0; i < n; i++ {
-			p := &self.head[i]
-			if !p.isUnset() {
-				self.index[p.Key] = i
-			}
-		}
-		return
+	headN := n
+	if headN > len(self.head) {
+		headN = len(self.head)
 	}
-	for i := 0; i < _DEFAULT_NODE_CAP; i++ {
+	live := 0
+	for i := 0; i < headN; i++ {
 		p := &self.head[i]
 		if !p.isUnset() {
 			self.index[p.Key] = i
+			live++
 		}
 	}
-	idx := _DEFAULT_NODE_CAP
-	for _, chunk := range self.tail {
-		limit := _DEFAULT_NODE_CAP
-		if rem := n - idx; rem < limit {
-			limit = rem
-		}
-		for j := 0; j < limit; j++ {
-			p := &chunk[j]
-			if !p.isUnset() {
-				self.index[p.Key] = idx + j
+	if n > headN && self.extra != nil {
+		idx := headN
+		for _, chunk := range self.extra.tail {
+			limit := _DEFAULT_NODE_CAP
+			if rem := n - idx; rem < limit {
+				limit = rem
+			}
+			for j := 0; j < limit; j++ {
+				p := &chunk[j]
+				if !p.isUnset() {
+					self.index[p.Key] = idx + j
+					live++
+				}
+			}
+			idx += limit
+			if idx >= n {
+				break
 			}
 		}
-		idx += limit
-		if idx >= n {
-			break
-		}
+	}
+	if len(self.index) < live {
+		self.ensureExtra().hasDupKey = true
 	}
 }
 
@@ -323,7 +579,14 @@ func (self *linkedPairs) Cap() int {
 	if self == nil {
 		return 0
 	}
-	return (len(self.tail) + 1) * _DEFAULT_NODE_CAP
+	c := len(self.head)
+	if c == 0 && self.extra == nil {
+		return _DEFAULT_NODE_CAP
+	}
+	if self.extra != nil {
+		c += len(self.extra.tail) * _DEFAULT_NODE_CAP
+	}
+	return c
 }
 
 func (self *linkedPairs) Len() int {
@@ -334,15 +597,17 @@ func (self *linkedPairs) Len() int {
 }
 
 func (self *linkedPairs) At(i int) *Pair {
-	if self == nil {
+	if self == nil || uint(i) >= uint(self.size) {
 		return nil
 	}
-	if i >= 0 && i < _DEFAULT_NODE_CAP && i < self.size {
+	if i < len(self.head) {
 		return &self.head[i]
-	} else if i >= _DEFAULT_NODE_CAP && i < self.size {
-		a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-		if a < len(self.tail) {
-			return &self.tail[a][b]
+	}
+	if self.extra != nil {
+		off := i - len(self.head)
+		a, b := off/_DEFAULT_NODE_CAP, off%_DEFAULT_NODE_CAP
+		if a < len(self.extra.tail) {
+			return &self.extra.tail[a][b]
 		}
 	}
 	return nil
@@ -357,6 +622,14 @@ func (self *linkedPairs) PairAtLive(liveIdx int, liveCount int) (*Pair, int) {
 	}
 	if self.size == liveCount {
 		return self.At(liveIdx), liveIdx
+	}
+	if ex := self.extra; ex != nil && ex.tombsInit && len(ex.tombs) > 0 &&
+		ex.tombsEpoch == atomic.LoadUint64(&astSyntaxErrEpoch) &&
+		self.size-len(ex.tombs) == liveCount {
+		slot := resolveLiveSlot(ex.tombs, liveIdx)
+		if v := self.At(slot); v != nil && v.Value.Exists() {
+			return v, slot
+		}
 	}
 	for slot := 0; slot < self.size; slot++ {
 		v := self.At(slot)
@@ -393,30 +666,85 @@ func (self *linkedPairs) visiblePrefixSlots(liveCount int) int {
 }
 
 func (self *linkedPairs) Push(v Pair) {
-	if self.index == nil && self.size < _DEFAULT_NODE_CAP {
-		self.head[self.size] = v
-		self.size++
+	i := self.size
+	if self.index == nil {
+		if i >= _Threshold_Index {
+			self.BuildIndex()
+		} else if i < len(self.head) {
+			self.head[i] = v
+			self.size = i + 1
+			if !v.Value.Exists() {
+				ex := self.syncTombs()
+				ex.tombs = insertTomb(ex.tombs, int32(i))
+			}
+			return
+		} else {
+			self.set(i, v)
+			if !v.Value.Exists() {
+				ex := self.syncTombs()
+				ex.tombs = insertTomb(ex.tombs, int32(i))
+			}
+			return
+		}
+	}
+	self.set(i, v)
+	if !v.Value.Exists() {
+		ex := self.syncTombs()
+		ex.tombs = insertTomb(ex.tombs, int32(i))
+	}
+	if v.isUnset() {
 		return
 	}
-	self.Set(self.size, v)
+	prevLen := len(self.index)
+	self.index[v.Key] = i
+	if len(self.index) == prevLen {
+		self.ensureExtra().hasDupKey = true
+	}
 }
 
 func (self *linkedPairs) push(key string, val Node) {
 	i := self.size
-	if self.index == nil && i < _DEFAULT_NODE_CAP {
-		self.head[i] = Pair{Key: key, Value: val}
-		self.size = i + 1
+	if self.index == nil {
+		if i < len(self.head) {
+			self.head[i] = Pair{Key: key, Value: val}
+			self.size = i + 1
+			if !val.Exists() {
+				ex := self.syncTombs()
+				ex.tombs = insertTomb(ex.tombs, int32(i))
+			}
+			return
+		}
+		self.set(i, Pair{Key: key, Value: val})
+		if !val.Exists() {
+			ex := self.syncTombs()
+			ex.tombs = insertTomb(ex.tombs, int32(i))
+		}
 		return
 	}
-	self.Set(i, Pair{Key: key, Value: val})
+	self.set(i, Pair{Key: key, Value: val})
+	if !val.Exists() {
+		ex := self.syncTombs()
+		ex.tombs = insertTomb(ex.tombs, int32(i))
+	}
+	prevLen := len(self.index)
+	self.index[key] = i
+	if len(self.index) == prevLen {
+		self.ensureExtra().hasDupKey = true
+	}
 }
 
 func (self *linkedPairs) Pop() {
 	if self == nil || self.size == 0 {
 		return
 	}
-	self.Unset(self.size - 1)
+	last := self.size - 1
+	self.Unset(last)
 	self.size--
+	if self.extra != nil && self.extra.tombsInit {
+		if n := len(self.extra.tombs); n > 0 && int(self.extra.tombs[n-1]) == last {
+			self.extra.tombs = self.extra.tombs[:n-1]
+		}
+	}
 }
 
 // Unset replaces physical slot i with a tombstone without moving chunked Node
@@ -432,10 +760,35 @@ func (self *linkedPairs) Unset(i int) bool {
 	}
 	key := p.Key
 	*p = tombstonePair
+	ex := self.syncTombs()
+	ex.tombs = insertTomb(ex.tombs, int32(i))
 	if self.index != nil {
 		self.reindexKey(key)
 	}
 	return true
+}
+
+func (self *linkedPairs) syncTombs() *pairsExtra {
+	ex := self.ensureExtra()
+	if !ex.tombsInit || ex.tombsEpoch != atomic.LoadUint64(&astSyntaxErrEpoch) {
+		self.rebuildTombs()
+	}
+	return ex
+}
+
+func (self *linkedPairs) rebuildTombs() {
+	if self.extra == nil {
+		return
+	}
+	cur := atomic.LoadUint64(&astSyntaxErrEpoch)
+	self.extra.tombs = self.extra.tombs[:0]
+	for i := 0; i < self.size; i++ {
+		if p := self.At(i); p != nil && !p.Value.Exists() {
+			self.extra.tombs = append(self.extra.tombs, int32(i))
+		}
+	}
+	self.extra.tombsEpoch = cur
+	self.extra.tombsInit = true
 }
 
 // UnsetLive tombstones the liveIdx-th non-tombstoned pair (0 <= liveIdx < liveCount)
@@ -453,15 +806,39 @@ func (self *linkedPairs) UnsetLive(liveIdx int, liveCount int) bool {
 func (self *linkedPairs) Replace(i int, v Pair) {
 	var prevKey string
 	hadPrev := false
-	if self.index != nil && i >= 0 && i < self.size {
-		if old := self.At(i); old != nil && !old.isUnset() && old.Key != v.Key {
+	oldSize := self.size
+	if self.index != nil && i >= 0 && i < oldSize {
+		if old := self.At(i); old != nil && !old.isUnset() && (v.isUnset() || old.Key != v.Key) {
 			prevKey, hadPrev = old.Key, true
 		}
 	}
 	self.set(i, v)
+	if oldSize < i {
+		ex := self.syncTombs()
+		for gap := oldSize; gap < i; gap++ {
+			ex.tombs = insertTomb(ex.tombs, int32(gap))
+		}
+	}
+	if !v.Value.Exists() {
+		ex := self.syncTombs()
+		ex.tombs = insertTomb(ex.tombs, int32(i))
+	} else if ex := self.extra; ex != nil && ex.tombsInit {
+		if ex.tombsEpoch != atomic.LoadUint64(&astSyntaxErrEpoch) {
+			self.rebuildTombs()
+		} else if len(ex.tombs) > 0 {
+			ex.tombs = removeTomb(ex.tombs, int32(i))
+		}
+	}
 	if self.index != nil {
 		if !v.isUnset() {
-			if cur, ok := self.index[v.Key]; !ok || i >= cur {
+			if cur, ok := self.index[v.Key]; ok {
+				if cur != i {
+					self.ensureExtra().hasDupKey = true
+				}
+				if i >= cur {
+					self.index[v.Key] = i
+				}
+			} else {
 				self.index[v.Key] = i
 			}
 		}
@@ -486,6 +863,9 @@ func (self *linkedPairs) reindexKey(key string) {
 		}
 	}
 	delete(self.index, key)
+	if self.extra == nil || !self.extra.hasDupKey {
+		return
+	}
 	for j := self.size - 1; j >= 0; j-- {
 		if p := self.At(j); p != nil && p.Key == key && !p.isUnset() {
 			self.index[key] = j
@@ -499,48 +879,29 @@ func (self *linkedPairs) Set(i int, v Pair) {
 }
 
 func (self *linkedPairs) set(i int, v Pair) {
-	if i < _DEFAULT_NODE_CAP {
+	if len(self.head) == 0 && self.extra == nil {
+		self.head = new(pairChunk)[:]
+	}
+	headLen := len(self.head)
+	if i < headLen {
 		self.head[i] = v
 		if self.size <= i {
 			self.size = i + 1
 		}
 		return
 	}
-	a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-	if a < 0 {
-		self.head[b] = v
-	} else {
-		self.growTailLength(a + 1)
-		var n = &self.tail[a]
-		if *n == nil {
-			*n = new(pairChunk)
-		}
-		(*n)[b] = v
+	off := i - headLen
+	a, b := off/_DEFAULT_NODE_CAP, off%_DEFAULT_NODE_CAP
+	ex := self.ensureExtra()
+	ex.growTailLength(a + 1)
+	n := &ex.tail[a]
+	if *n == nil {
+		*n = new(pairChunk)
 	}
+	(*n)[b] = v
 	if self.size <= i {
 		self.size = i + 1
 	}
-}
-
-func (self *linkedPairs) growTailLength(l int) {
-	if l <= len(self.tail) {
-		return
-	}
-	if self.tail == nil && l <= len(self.tailBuf) {
-		self.tail = self.tailBuf[:l]
-		return
-	}
-	c := cap(self.tail)
-	for c < l {
-		c += 1 + c>>_APPEND_GROW_SHIFT
-	}
-	if c == cap(self.tail) {
-		self.tail = self.tail[:l]
-		return
-	}
-	tmp := make([]*pairChunk, l, c)
-	copy(tmp, self.tail)
-	self.tail = tmp
 }
 
 // linear search
@@ -560,30 +921,31 @@ func (self *linkedPairs) Get(key string) (*Pair, int) {
 		}
 	}
 linear_search:
-	if self.size <= _DEFAULT_NODE_CAP {
-		for i := 0; i < self.size; i++ {
-			if n := &self.head[i]; n.Key == key && !n.isUnset() {
-				return n, i
-			}
-		}
-		return nil, -1
+	headN := self.size
+	if headN > len(self.head) {
+		headN = len(self.head)
 	}
-	for i := 0; i < _DEFAULT_NODE_CAP; i++ {
+	for i := 0; i < headN; i++ {
 		if n := &self.head[i]; n.Key == key && !n.isUnset() {
 			return n, i
 		}
 	}
-	rem := self.size - _DEFAULT_NODE_CAP
-	for cIdx, chunk := range self.tail {
+	rem := self.size - headN
+	if rem <= 0 || self.extra == nil {
+		return nil, -1
+	}
+	base := headN
+	for _, chunk := range self.extra.tail {
 		limit := _DEFAULT_NODE_CAP
 		if rem < limit {
 			limit = rem
 		}
 		for j := 0; j < limit; j++ {
 			if n := &chunk[j]; n.Key == key && !n.isUnset() {
-				return n, (cIdx+1)*_DEFAULT_NODE_CAP + j
+				return n, base + j
 			}
 		}
+		base += limit
 		rem -= limit
 		if rem <= 0 {
 			break
@@ -593,46 +955,50 @@ linear_search:
 }
 
 func (self *linkedPairs) ToSlice(con []Pair) {
-	if len(con) < self.size {
+	if len(con) < self.size || self.size == 0 {
 		return
 	}
-	i := self.size - 1
-	a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-
-	if a < 0 {
-		copy(con, self.head[:b+1])
+	headN := self.size
+	if headN > len(self.head) {
+		headN = len(self.head)
+	}
+	copy(con, self.head[:headN])
+	rem := self.size - headN
+	if rem <= 0 || self.extra == nil {
 		return
-	} else {
-		copy(con, self.head[:])
-		con = con[_DEFAULT_NODE_CAP:]
 	}
-
-	for i := 0; i < a; i++ {
-		copy(con, self.tail[i][:])
-		con = con[_DEFAULT_NODE_CAP:]
+	con = con[headN:]
+	for _, chunk := range self.extra.tail {
+		limit := rem
+		if limit > _DEFAULT_NODE_CAP {
+			limit = _DEFAULT_NODE_CAP
+		}
+		copy(con, chunk[:limit])
+		con = con[limit:]
+		rem -= limit
+		if rem <= 0 {
+			break
+		}
 	}
-	copy(con, self.tail[a][:b+1])
 }
 
 func (self *linkedPairs) ToMap(con map[string]Node) {
 	n := self.size
-	if n <= _DEFAULT_NODE_CAP {
-		for i := 0; i < n; i++ {
-			p := &self.head[i]
-			if !p.isUnset() {
-				con[p.Key] = p.Value
-			}
-		}
-		return
+	headN := n
+	if headN > len(self.head) {
+		headN = len(self.head)
 	}
-	for i := 0; i < _DEFAULT_NODE_CAP; i++ {
+	for i := 0; i < headN; i++ {
 		p := &self.head[i]
 		if !p.isUnset() {
 			con[p.Key] = p.Value
 		}
 	}
-	rem := n - _DEFAULT_NODE_CAP
-	for _, chunk := range self.tail {
+	rem := n - headN
+	if rem <= 0 || self.extra == nil {
+		return
+	}
+	for _, chunk := range self.extra.tail {
 		limit := _DEFAULT_NODE_CAP
 		if rem < limit {
 			limit = rem
@@ -653,43 +1019,85 @@ func (self *linkedPairs) ToMap(con map[string]Node) {
 func (self *linkedPairs) copyPairs(to []Pair, from []Pair, base int, l int) {
 	copy(to, from)
 	if self.index != nil {
+		dup := false
 		for i := 0; i < l; i++ {
 			if !from[i].isUnset() {
+				prevLen := len(self.index)
 				self.index[from[i].Key] = base + i
+				if len(self.index) == prevLen {
+					dup = true
+				}
 			}
+		}
+		if dup {
+			self.ensureExtra().hasDupKey = true
 		}
 	}
 }
 
 func (self *linkedPairs) FromSlice(con []Pair) {
+	if self.index != nil && len(self.index) > 0 {
+		for k := range self.index {
+			delete(self.index, k)
+		}
+	}
+	if self.extra != nil {
+		self.extra.tombs = self.extra.tombs[:0]
+		self.extra.tombsInit = false
+		for i := range self.extra.tail {
+			self.extra.tail[i] = nil
+		}
+		self.extra.tail = self.extra.tail[:0]
+		self.extra.hasDupKey = false
+	}
 	self.size = len(con)
 	if self.size == 0 {
 		return
 	}
-	i := self.size - 1
-	a, b := i/_DEFAULT_NODE_CAP-1, i%_DEFAULT_NODE_CAP
-	if a < 0 {
-		self.copyPairs(self.head[:b+1], con, 0, b+1)
+	for idx := range con {
+		if !con[idx].Value.Exists() {
+			ex := self.ensureExtra()
+			if !ex.tombsInit {
+				ex.tombsEpoch = atomic.LoadUint64(&astSyntaxErrEpoch)
+				ex.tombsInit = true
+			}
+			ex.tombs = append(ex.tombs, int32(idx))
+		}
+	}
+	if len(self.head) == 0 {
+		if self.size <= _DEFAULT_NODE_CAP {
+			self.head = new(pairChunk)[:]
+		} else {
+			self.head = make([]Pair, self.size)
+		}
+	}
+	headLen := len(self.head)
+	if self.size <= headLen {
+		self.copyPairs(self.head[:self.size], con, 0, self.size)
 		return
+	}
+	self.copyPairs(self.head, con[:headLen], 0, headLen)
+	con = con[headLen:]
+	nChunks := (len(con) + _DEFAULT_NODE_CAP - 1) / _DEFAULT_NODE_CAP
+	ex := self.ensureExtra()
+	if cap(ex.tail) < nChunks {
+		c := nChunks + nChunks>>_APPEND_GROW_SHIFT
+		ex.tail = make([]*pairChunk, nChunks, c)
 	} else {
-		self.copyPairs(self.head[:], con, 0, len(self.head))
-		con = con[_DEFAULT_NODE_CAP:]
+		ex.tail = ex.tail[:nChunks]
 	}
-
-	if cap(self.tail) <= a {
-		c := (a + 1) + (a+1)>>_APPEND_GROW_SHIFT
-		self.tail = make([]*pairChunk, a+1, c)
+	base := headLen
+	for i := 0; i < nChunks; i++ {
+		chunk := new(pairChunk)
+		limit := len(con)
+		if limit > _DEFAULT_NODE_CAP {
+			limit = _DEFAULT_NODE_CAP
+		}
+		self.copyPairs(chunk[:limit], con[:limit], base, limit)
+		ex.tail[i] = chunk
+		base += limit
+		con = con[limit:]
 	}
-	self.tail = self.tail[:a+1]
-
-	for i := 0; i < a; i++ {
-		self.tail[i] = new(pairChunk)
-		self.copyPairs(self.tail[i][:], con, (i+1)*_DEFAULT_NODE_CAP, len(self.tail[i]))
-		con = con[_DEFAULT_NODE_CAP:]
-	}
-
-	self.tail[a] = new(pairChunk)
-	self.copyPairs(self.tail[a][:b+1], con, (a+1)*_DEFAULT_NODE_CAP, b+1)
 }
 
 func (self *linkedPairs) Less(i, j int) bool {
@@ -703,6 +1111,9 @@ func (self *linkedPairs) Swap(i, j int) {
 
 func (self *linkedPairs) Sort() {
 	sort.Stable(self)
+	if self.extra != nil && self.extra.tombsInit {
+		self.rebuildTombs()
+	}
 	if self.index != nil {
 		for k := range self.index {
 			delete(self.index, k)
@@ -727,18 +1138,22 @@ func lessFrom(a, b string, d int) bool {
 }
 
 type parseObjectStack struct {
-	parser Parser
-	v      linkedPairs
+	parser     Parser
+	v          linkedPairs
+	headBuf    pairChunk
+	sharedSlab sharedRawSlab
 }
 
 type parseArrayStack struct {
-	parser Parser
-	v      linkedNodes
+	parser  Parser
+	v       linkedNodes
+	headBuf nodeChunk
 }
 
 func newLazyArray(p *Parser) Node {
 	s := new(parseArrayStack)
 	s.parser = *p
+	s.v.head = s.headBuf[:]
 	return Node{
 		t: _V_ARRAY_LAZY,
 		p: unsafe.Pointer(s),
@@ -748,6 +1163,7 @@ func newLazyArray(p *Parser) Node {
 func newLazyObject(p *Parser) Node {
 	s := new(parseObjectStack)
 	s.parser = *p
+	s.v.head = s.headBuf[:]
 	return Node{
 		t: _V_OBJECT_LAZY,
 		p: unsafe.Pointer(s),

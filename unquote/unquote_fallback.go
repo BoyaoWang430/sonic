@@ -53,6 +53,10 @@ func getu4(s []byte) rune {
 // unquoteBytes is a fallback implementation copied from Go standard library
 // encoding/json/decode.go. This is used when native unquote is not available.
 func unquoteBytes(s []byte) (t []byte, ok bool) {
+	return unquoteBytesInto(s, nil)
+}
+
+func unquoteBytesInto(s []byte, dst []byte) (t []byte, ok bool) {
 	// Check for unusual characters. If there are none,
 	// then no unquoting is needed, so return a slice of the
 	// original bytes.
@@ -76,7 +80,12 @@ func unquoteBytes(s []byte) (t []byte, ok bool) {
 		return s, true
 	}
 
-	b := make([]byte, len(s)+2*utf8.UTFMax)
+	var b []byte
+	if cap(dst) >= len(s)+2*utf8.UTFMax {
+		b = dst[:cap(dst)]
+	} else {
+		b = make([]byte, len(s)+2*utf8.UTFMax)
+	}
 	w := copy(b, s[0:r])
 	for r < len(s) {
 		// Out of room? Can only happen if s is full of
@@ -194,6 +203,27 @@ func String(s string) (ret string, err types.ParsingError) {
 		return "", types.ERR_INVALID_ESCAPE
 	}
 	return string(result), 0
+}
+
+// IntoBytes is same with String besides it output result into a buffer m
+func IntoBytes(s string, m *[]byte) types.ParsingError {
+	if cap(*m) < len(s) {
+		return types.ERR_EOF
+	}
+	dst := (*m)[:0:cap(*m)]
+	result, ok := unquoteBytesInto(rt.Str2Mem(s), dst)
+	if !ok {
+		return types.ERR_INVALID_ESCAPE
+	}
+	if len(result) > cap(*m) {
+		return types.ERR_EOF
+	}
+	out := (*m)[:len(result)]
+	if len(result) > 0 && &result[0] != &out[0] {
+		copy(out, result)
+	}
+	*m = out
+	return 0
 }
 
 // String unescapes an escaped string (not including `"` at beginning and end)

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/bytedance/sonic/internal/native/types"
 	"github.com/bytedance/sonic/internal/rt"
@@ -78,13 +79,45 @@ const (
 	parseModeRawContainer
 )
 
+type sharedRawNode struct {
+	mu  sync.RWMutex
+	raw string
+	val Node // published once under mu.Lock via atomic.StoreInt64(&val.t, n.t)
+}
+
+func (sr *sharedRawNode) materialize() *Node {
+	if atomic.LoadInt64(&sr.val.t) != 0 {
+		return &sr.val
+	}
+	sr.mu.Lock()
+	defer sr.mu.Unlock()
+	if atomic.LoadInt64(&sr.val.t) != 0 {
+		return &sr.val
+	}
+	parser := Parser{s: sr.raw, mode: parseModeLoadOnceRoot}
+	n, e := parser.Parse()
+	if e != 0 {
+		n = *newSyntaxError(parser.syntaxError(e))
+	}
+	sr.val.l = n.l
+	sr.val.p = n.p
+	atomic.StoreInt64(&sr.val.t, n.t)
+	return &sr.val
+}
+
+type sharedRawSlab struct {
+	buf  [4]sharedRawNode
+	used int
+}
+
 type Parser struct {
-	p      int
-	s      string
-	mode   parseMode
-	depth  uint16 // open containers in parseModeRawContainer
-	dbuf   *byte
-	muPool *linkedPairs
+	p          int
+	s          string
+	mode       parseMode
+	depth      uint16 // open containers in parseModeEager / parseModeRawContainer
+	dbuf       *byte
+	sharedSlab *sharedRawSlab
+	work       *eagerWorkBuf
 }
 
 /** Parser Private Methods **/
@@ -249,6 +282,182 @@ func (self *Parser) decodeArray(ret *linkedNodes) (Node, types.ParsingError) {
 	}
 }
 
+func (self *Parser) decodeArrayEager() (Node, types.ParsingError) {
+	sp := self.p
+	ns := len(self.s)
+
+	if self.p = self.lspace(sp); self.p >= ns {
+		return Node{}, types.ERR_EOF
+	}
+	if self.s[self.p] == ']' {
+		self.p++
+		return Node{t: types.V_ARRAY}, 0
+	}
+
+	buf := self.work
+	ownBuf := false
+	if buf == nil {
+		buf = acquireEagerWorkBuf()
+		self.work = buf
+		ownBuf = true
+	}
+	start := len(buf.nodes)
+	self.depth++
+	for {
+		val, err := self.Parse()
+		if err != 0 {
+			self.depth--
+			buf.nodes = buf.nodes[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, err
+		}
+		buf.nodes = append(buf.nodes, val)
+		if len(buf.nodes) > buf.nodeHigh {
+			buf.nodeHigh = len(buf.nodes)
+		}
+		self.p = self.lspace(self.p)
+		if self.p >= ns {
+			self.depth--
+			buf.nodes = buf.nodes[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, types.ERR_EOF
+		}
+		switch self.s[self.p] {
+		case ',':
+			self.p++
+		case ']':
+			self.p++
+			self.depth--
+			hdr := allocExactArray(buf.nodes[start:])
+			n := len(buf.nodes) - start
+			buf.nodes = buf.nodes[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{t: types.V_ARRAY, l: uint(n), p: unsafe.Pointer(hdr)}, 0
+		default:
+			self.depth--
+			buf.nodes = buf.nodes[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, types.ERR_INVALID_CHAR
+		}
+	}
+}
+
+func (self *Parser) decodeObjectEager() (Node, types.ParsingError) {
+	sp := self.p
+	ns := len(self.s)
+
+	if self.p = self.lspace(sp); self.p >= ns {
+		return Node{}, types.ERR_EOF
+	}
+	if self.s[self.p] == '}' {
+		self.p++
+		return Node{t: types.V_OBJECT}, 0
+	}
+
+	buf := self.work
+	ownBuf := false
+	if buf == nil {
+		buf = acquireEagerWorkBuf()
+		self.work = buf
+		ownBuf = true
+	}
+	start := len(buf.pairs)
+	self.depth++
+	for {
+		kStart, ep := self.decodeKey()
+		if kStart < 0 {
+			self.depth--
+			buf.pairs = buf.pairs[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, types.ERR_INVALID_CHAR
+		}
+		key := self.s[kStart : self.p-1]
+		if ep != -1 {
+			var err types.ParsingError
+			if key, err = buf.unquoteSmall(key); err != 0 {
+				self.depth--
+				buf.pairs = buf.pairs[:start]
+				if ownBuf {
+					self.work = nil
+					releaseEagerWorkBuf(buf)
+				}
+				return Node{}, err
+			}
+		}
+		if err := self.delim(); err != 0 {
+			self.depth--
+			buf.pairs = buf.pairs[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, err
+		}
+		val, err := self.Parse()
+		if err != 0 {
+			self.depth--
+			buf.pairs = buf.pairs[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, err
+		}
+		buf.pairs = append(buf.pairs, Pair{Key: key, Value: val})
+		if len(buf.pairs) > buf.pairHigh {
+			buf.pairHigh = len(buf.pairs)
+		}
+		self.p = self.lspace(self.p)
+		if self.p >= ns {
+			self.depth--
+			buf.pairs = buf.pairs[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, types.ERR_EOF
+		}
+		switch self.s[self.p] {
+		case ',':
+			self.p++
+		case '}':
+			self.p++
+			self.depth--
+			hdr := allocExactObject(buf.pairs[start:])
+			n := len(buf.pairs) - start
+			buf.pairs = buf.pairs[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{t: types.V_OBJECT, l: uint(n), p: unsafe.Pointer(hdr)}, 0
+		default:
+			self.depth--
+			buf.pairs = buf.pairs[:start]
+			if ownBuf {
+				self.work = nil
+				releaseEagerWorkBuf(buf)
+			}
+			return Node{}, types.ERR_INVALID_CHAR
+		}
+	}
+}
+
 func (self *Parser) decodeObject(ret *linkedPairs) (Node, types.ParsingError) {
 	sp := self.p
 	ns := len(self.s)
@@ -266,7 +475,6 @@ func (self *Parser) decodeObject(ret *linkedPairs) (Node, types.ParsingError) {
 
 	skipChild := self.mode == parseModeSkipChildren
 	if self.mode == parseModeLoadOnceRoot {
-		self.muPool = ret
 		self.mode = parseModeLoadOnceChild
 	}
 
@@ -350,7 +558,13 @@ func (self *Parser) decodeString(iv int64, ep int) (Node, types.ParsingError) {
 	}
 
 	/* unquote the string */
-	out, err := unquote.String(s)
+	var out string
+	var err types.ParsingError
+	if self.work != nil {
+		out, err = self.work.unquoteSmall(s)
+	} else {
+		out, err = unquote.String(s)
+	}
 
 	/* check for errors */
 	if err != 0 {
@@ -510,14 +724,11 @@ parse_array:
 			}
 			self.p = p
 		}
-		if self.mode == parseModeRawContainer {
-			self.depth++
-			node, err := self.decodeArray(new(linkedNodes))
-			self.depth--
-			return node, err
+		if self.mode == parseModeEager || self.mode == parseModeRawContainer {
+			return self.decodeArrayEager()
 		}
 		if self.mode != parseModeLazy {
-			return self.decodeArray(new(linkedNodes))
+			return self.decodeArray(newDefaultLinkedNodes())
 		}
 		return newLazyArray(self), 0
 	}
@@ -552,14 +763,11 @@ parse_object:
 			}
 			self.p = p
 		}
-		if self.mode == parseModeRawContainer {
-			self.depth++
-			node, err := self.decodeObject(new(linkedPairs))
-			self.depth--
-			return node, err
+		if self.mode == parseModeEager || self.mode == parseModeRawContainer {
+			return self.decodeObjectEager()
 		}
 		if self.mode != parseModeLazy {
-			return self.decodeObject(new(linkedPairs))
+			return self.decodeObject(newDefaultLinkedPairs())
 		}
 		return newLazyObject(self), 0
 	}
@@ -922,31 +1130,40 @@ func backward(src string, i int) int {
 }
 
 func (self *Parser) newRawNode(str string, typ types.ValueType, lock bool) Node {
-	ret := Node{
-		t: typ | _V_RAW,
-		p: rt.StrPtr(str),
-		l: uint(len(str)),
-	}
-	if lock {
-		if self.muPool != nil {
-			ret.m = self.muPool.allocMutex()
-		} else {
-			ret.m = new(sync.RWMutex)
+	if !lock {
+		return Node{
+			t: typ | _V_RAW,
+			p: rt.StrPtr(str),
+			l: uint(len(str)),
 		}
 	}
-	return ret
+	if self.sharedSlab == nil || self.sharedSlab.used >= len(self.sharedSlab.buf) {
+		self.sharedSlab = new(sharedRawSlab)
+	}
+	sr := &self.sharedSlab.buf[self.sharedSlab.used]
+	self.sharedSlab.used++
+	sr.raw = str
+	return Node{
+		t: typ | _V_RAW | _V_SHARED,
+		p: unsafe.Pointer(sr),
+		l: uint(len(str)),
+	}
 }
 
 func newRawNode(str string, typ types.ValueType, lock bool) Node {
-	ret := Node{
-		t: typ | _V_RAW,
-		p: rt.StrPtr(str),
+	if !lock {
+		return Node{
+			t: typ | _V_RAW,
+			p: rt.StrPtr(str),
+			l: uint(len(str)),
+		}
+	}
+	sr := &sharedRawNode{raw: str}
+	return Node{
+		t: typ | _V_RAW | _V_SHARED,
+		p: unsafe.Pointer(sr),
 		l: uint(len(str)),
 	}
-	if lock {
-		ret.m = new(sync.RWMutex)
-	}
-	return ret
 }
 
 var typeJumpTable = [256]types.ValueType{
@@ -974,36 +1191,19 @@ func switchRawType(c byte) types.ValueType {
 }
 
 func (self *Node) loadt() types.ValueType {
-	if self.m == nil {
+	if self.t&_V_SHARED == 0 {
 		return self.t
 	}
-	return (types.ValueType)(atomic.LoadInt64(&self.t))
+	sr := (*sharedRawNode)(self.p)
+	if vt := atomic.LoadInt64(&sr.val.t); vt != 0 {
+		return vt
+	}
+	return self.t
 }
 
-func (self *Node) lock() bool {
-	if m := self.m; m != nil {
-		m.Lock()
-		return true
+func (self *Node) resolveShared() *Node {
+	if self != nil && self.t&_V_SHARED != 0 {
+		return (*sharedRawNode)(self.p).materialize()
 	}
-	return false
-}
-
-func (self *Node) unlock() {
-	if m := self.m; m != nil {
-		m.Unlock()
-	}
-}
-
-func (self *Node) rlock() bool {
-	if m := self.m; m != nil {
-		m.RLock()
-		return true
-	}
-	return false
-}
-
-func (self *Node) runlock() {
-	if m := self.m; m != nil {
-		m.RUnlock()
-	}
+	return self
 }
